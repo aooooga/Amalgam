@@ -48,6 +48,7 @@ class CSentryRange
 		// invalidation stamps
 		Vec3 m_vOrigin = {};
 		float m_flEyeZ = 0.f; // catches upgrades/construction raising the eye
+		int m_iIndex = 0;     // entity index, to re-find the sentry once it stops being enumerated (dormant)
 
 		// derived once per (re)build
 		Vec3 m_vEye = {};

@@ -430,7 +430,7 @@ void CRearView::Capture(void* rcx, const CViewSetup& tView)
 	// it is CLAMPED, not FOV-sanitized. m_flFovX is only an estimate of the
 	// effective warp FOV, so the offset trims the seam until on-screen enemies stop
 	// ghosting behind.
-	float flBaseFOV = F::FlexFOV.m_bComposite ? F::FlexFOV.m_flFovX : tView.fov;
+	float flBaseFOV = F::FlexFOV.DisplayFov(tView.fov);
 	if (flBaseFOV != flBaseFOV || flBaseFOV <= 1.f)
 		flBaseFOV = 100.f;
 	const float flFrontFOV = std::clamp(flBaseFOV + Vars::Visuals::UI::RearViewFOVOffset.Value, 1.f, 350.f);

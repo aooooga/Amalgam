@@ -691,6 +691,18 @@ NAMESPACE_BEGIN(Vars)
 			// so the cost is one frame of animation/translation lag at the
 			// crosshair on alternate frames - below typical interp latency.
 			CVar(FlexFOVStaggerFront, "Stagger front## FlexFOVStaggerFront", false, VISUAL);
+			// Minimum frames between SCHEDULED refreshes of a peripheral face. The
+			// stagger budget above sets how many faces may refresh per frame; this
+			// sets how often any one of them is allowed to ask. 1 = the old
+			// behaviour (with 2 side faces and budget 1: one side pass every
+			// frame). 4 halves that to one side pass every other frame, i.e. 1.5
+			// scene passes/frame instead of 2 - the largest remaining lever on the
+			// capture cost. Safe because the composite compensates rotation
+			// exactly and a face whose sampled region escapes what it holds
+			// recaptures off-schedule regardless of this interval; what it does
+			// cost is N frames of translation/animation lag in the periphery.
+			CVar(FlexFOVPeripheryInterval, "Periphery interval## FlexFOVPeripheryInterval", 1, VISUAL, 1, 8);
+			CVar(FlexFOVCaptureBudget, "Peripheral budget (ms)## FlexFOVCaptureBudget", 0.f, VISUAL | SLIDER_CLAMP, 0.f, 8.f, 0.25f);
 			// Render the non-front cube faces cheap: skip cosmetics, cull small
 			// entities (projectiles/pickups/ragdolls/weapons) past 1500u, and
 			// drop per-model detail (eyes/flex/jiggle, forced low LOD). The

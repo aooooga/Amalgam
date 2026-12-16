@@ -3,14 +3,13 @@
 #include "../../../SDK/Definitions/Misc/CViewSetup.h"
 
 #include <vector>
+#include "FlexProjection.h"
+#include "FlexMesh.h"
 
 class IMesh;
 
-// Wide-angle FOV via globe reprojection (blinky / flex-fov technique).
-//
-// Phase 1: capture the scene as a view-aligned cube of 6 faces rendered from
-// the player's eye, then blit those faces to screen as debug thumbnails to
-// verify the globe captures correctly. No reprojection yet - that is Phase 3.
+// Wide-angle FOV with a pre-capture projection plan, selective scene captures,
+// and an indexed nonlinear composite. Overlay projection inverts the same warp.
 
 class CFlexFOV
 {
@@ -44,6 +43,24 @@ public:
 		PROF_MODELS,		// IVModelRender::DrawModelExecute (subset of world/translucent)
 		PROF_COUNT
 	};
+	// Why a frame showed the normal view instead of the composite. The first
+	// failure in a frame wins; FinishView latches it for the overlay and menu.
+	enum EFallback : unsigned char
+	{
+		FB_NONE = 0,
+		FB_NOT_IN_GAME,	// no local player, materials not loaded
+		FB_VIEW,		// not a supported main view (HUD-less, ortho, subrect...)
+		FB_ZOOM,		// scoped: the engine's zoomed view is shown instead
+		FB_DEBOUNCE,	// rig or target size changing; waiting for it to settle
+		FB_PLAN,		// lens plan rejected (domain, coverage or orientation)
+		FB_ALLOC,		// render targets could not be allocated
+		FB_CAPTURE,		// a demanded camera has no valid capture
+		FB_MESH,		// composite UVs fell outside a capture
+		FB_STAGE,		// staging target missing or submission incomplete
+		FB_VIEWPORT,	// main viewport does not match the staged image
+		FB_PAINT,		// staged, but never presented this frame
+		FB_COUNT
+	};
 	enum EProfCtx
 	{
 		CTX_MAIN = 0,	// the real main pass (full or scene-stripped)
@@ -59,6 +76,63 @@ private:
 	IMaterial* m_pFaceMaterials[FACE_COUNT] = {};
 
 	bool m_bWideRig = false;        // rig the current textures were built for
+	// Lens inputs that select a rig. A wide-rig plan that fails for a key is
+	// remembered, and ComputeRig picks the cube for that key instead.
+	struct LensKey
+	{
+		float fov = 0.f, aspect = 0.f, strength = 0.f, lo = 0.f, hi = 0.f;
+		bool radial = false, vertical = false;
+		bool operator==(const LensKey&) const = default;
+	};
+	LensKey m_tWideRejected = {};
+	bool m_bWideRejected = false;
+	LensKey CurrentLensKey(float flAspect) const;
+	EFallback m_eFallback = FB_NONE, m_eLastFallback = FB_NONE;
+	void Fallback(EFallback e) { if (m_eFallback == FB_NONE) m_eFallback = e; }
+	bool m_bFrameReady = false, m_bRecovery = true;
+	unsigned m_retireTick = 0;
+	int m_lastRetireFrame = -1;
+	float m_displayFov = 0.f;
+	struct FrameTimes
+	{
+		float capture, composite, mesh, viewmodel, main, scene;
+		bool cheap, skipped;
+	} m_lastFrame{};
+	bool m_bPlanStaggerFront = false;
+	unsigned int m_uPlanGen = 0;
+	std::vector<Vec3> m_vPlanRays;
+	double m_flMismatchStart = -1.0;
+	bool m_bPendingWide = false;
+	int m_iPendingW = 0, m_iPendingH = 0;
+	FlexProjection::FaceMesh m_mesh[FACE_COUNT];
+	std::vector<int> m_vertexMap[FACE_COUNT];
+	std::vector<unsigned char> m_mask;
+	bool PrepareMesh();
+	ITexture* m_stageTexture = nullptr;
+	IMaterial* m_stageMaterial = nullptr;
+	double m_nextStage = 0;
+	bool m_staged = false;
+	bool EnsureStage();
+	bool PresentStage();
+	int m_meshW = 0, m_meshH = 0;
+	unsigned m_meshPlan = 0;
+	double m_nextBake = 0.0;
+	bool PrepareProjection(float flAspect);
+	bool m_bPlanValid = false;
+	FlexProjection::RayCtx m_tLens;
+	// Seed table for overlay projection, rebuilt in slices once a plan has
+	// stayed unchanged for LUT_SETTLE_FRAMES (vertical stereo replans while
+	// pitching, and a table nobody keeps is wasted work).
+	FlexProjection::InverseLut m_tLensLut;
+	unsigned m_uLutGen = 0, m_uLutWait = 0;
+	static constexpr unsigned LUT_SETTLE_FRAMES = 8;
+	static constexpr int LUT_ROWS_PER_FRAME = 4;
+	float m_flFaceShare[FACE_COUNT] = {}, m_flFaceCostMs[FACE_COUNT] = {};
+	double m_flFaceCapTime[FACE_COUNT] = {};
+	Vec3 m_vFaceCapOrigin[FACE_COUNT] = {};
+	bool m_bMipmaps = false, m_bPendingMipmaps = false;
+	double m_flNextAllocation = 0.0;
+	bool EnsureFaces();
 
 	// Mini-vprof accumulators; latched into the public m_*Frame snapshots once
 	// per frame by SnapshotProfFrame.
@@ -66,36 +140,30 @@ private:
 	int m_nProfModelsAccum[CTX_COUNT] = {};
 	int m_nFaceModelsAccum[FACE_COUNT] = {}; // PROF_MODELS split per capture face
 	int m_nW2SAccum = 0;                     // composite WorldToScreen calls
+	float m_flW2SAccumMs = 0.f;              // their inclusive time (debug only)
 
 	// Deferred RT destruction. The queued material system renders on a worker
 	// thread 1-2 frames behind the main thread (the crash logs show it faulting
 	// inside shaderapidx9 on a vstdlib pool thread), so a texture/material we
 	// destroy mid-frame can still be referenced by queued draw commands. On a
 	// rig/size rebuild the old faces are therefore RETIRED (kept alive, just
-	// unhooked) and only actually destroyed once they are several capture frames
-	// old - by then no queued command can still reference them.
+	// unhooked) and only actually destroyed once they are several render frames
+	// old and the locked render context is no longer queued.
 	struct RetiredFace
 	{
 		IMaterial* m_pMaterial;
 		ITexture* m_pTexture;
 		unsigned int m_uFrame;
+		size_t m_uBytes = 0; // estimated colour bytes of m_pTexture
 	};
 	std::vector<RetiredFace> m_vRetired;
 	unsigned int m_uCaptureFrame = 0;
 
-	// Retained composite meshes. The triangle buckets are cached across frames,
-	// but the dynamic-mesh draw path still re-uploaded them every frame (~tens
-	// of thousands of identical vertex writes whenever the camera was still).
-	// One frame after the buckets stabilize they're baked into per-face static
-	// meshes and drawn with zero per-frame upload; frames where the buckets
-	// rebuilt (param change, stagger while turning) draw through the dynamic
-	// mesh as before, so the per-frame-rebuild case never churns static
-	// buffers. m_uCompBucketGen bumps on every bucket rebuild; m_uCompMeshGen
-	// is the generation the retained meshes were baked from (0 = none) - the
-	// retained path only draws when they match.
+	// Stable faces stay on the GPU even when a different camera needs
+	// rotation compensation. Invalidate on topology, viewport or UV change.
 	IMesh* m_pCompMesh[FACE_COUNT] = {};
-	unsigned int m_uCompBucketGen = 1;
-	unsigned int m_uCompMeshGen = 0;
+	unsigned m_stableFrames[FACE_COUNT] = {};
+	static constexpr unsigned int COMP_BAKE_STABLE_FRAMES = 3;
 
 	// Like RetiredFace: the queued render thread can still replay draw commands
 	// referencing a static mesh for a couple frames after it went stale, so
@@ -109,7 +177,7 @@ private:
 
 	// Moves the retained composite meshes onto the retired list and marks the
 	// retained generation stale (geometry changed or is going away).
-	void RetireCompMeshes();
+	void RetireCompMeshes(int face = -1);
 
 	// Moves the current face materials/textures onto the retired list (no
 	// destruction) so Initialize can build the replacement set.
@@ -117,8 +185,14 @@ private:
 	// Destroys retired entries older than the safety margin (all of them when
 	// bAll, for the real DLL unload).
 	void DrainRetired(bool bAll);
+	// Counts distinct render frames for retirement ages. Safe to call more
+	// than once per frame.
+	void AdvanceRetireTick();
 
-	void RenderFace(void* rcx, const CViewSetup& pViewSetup, int iFace, const Vec3& vAngles, float flFovX, float flAspect);
+	// Consecutive allocation failures, for exponential retry backoff.
+	unsigned m_allocFailures = 0, m_stageFailures = 0;
+
+	bool RenderFace(void* rcx, const CViewSetup& pViewSetup, int iFace, const Vec3& vAngles, float flFovX, float flAspect);
 
 	// Target square face resolution for the current quality slider (screen height
 	// * fidelity compensation * quality). Rebuilt when this changes.
@@ -130,26 +204,23 @@ private:
 	void ComputeRig(bool& bWide, int& iW, int& iH);
 
 public:
-	// Captures all 6 faces into their render targets. Called from the
-	// CViewRender_RenderView hook (after the original main-view render).
+	// Plans and captures required faces before the original main-view render.
 	void CaptureGlobe(void* rcx, const CViewSetup& pViewSetup);
 
 	// True when the composite is active and fully able to render this frame, so
 	// the CViewRender_RenderView hook can run the normal main-view render as a
 	// cheap pass (the composite covers every pixel anyway).
 	bool ShouldReplaceView();
+	bool Presenting() const { return m_bFrameReady && m_bPaintedComposite && !m_bDrawing; }
+	void BeginView(const CViewSetup& view, int flags);
+	void FinishView();
+	float DisplayFov(float ordinary) const { return m_bPaintedComposite ? m_displayFov : ordinary; }
 
-	// Wraps the main-view CALL_ORIGINAL when ShouldReplaceView(): zeroes the
-	// scene-draw cvars (world / entities / skybox / viewmodel / particles) so the
-	// redundant main render costs almost nothing, while the engine still runs the
-	// rest of the pass - crucially the in-game HUD paint that lives inside
-	// RenderView, which is what draws the composite. (Skipping CALL_ORIGINAL
-	// entirely skipped that paint too and froze the screen.) While
-	// m_bReplacingView is set the CViewRender_ViewDrawScene hook additionally
-	// skips the scene call outright, cutting the CPU-side setup (world/renderable
-	// list building, water views) the cvars can't reach; the cvars stay as the
-	// fallback (and still gate the 3d-skybox + viewmodel draws, which live
-	// outside ViewDrawScene).
+	// Arm only the main scene. Leave all render gates intact until the
+	// scene hook has submitted a complete replacement to the viewport.
+	void StageComposite();
+	bool m_replacePending = false;
+	bool TryReplaceScene(const CViewSetup& view);
 	void BeginCheapMainView();
 	void EndCheapMainView();
 
@@ -157,7 +228,7 @@ public:
 	// Called from IEngineVGui_Paint.
 	void DrawDebug();
 
-	// Mesh-ladder composite (currently M1: fullscreen FRONT-face quad).
+	// Indexed nonlinear composite using the current capture plan.
 	// Called from IEngineVGui_Paint.
 	void DrawComposite();
 
@@ -169,18 +240,48 @@ public:
 
 	// Forward flex-FOV projection: maps a world position to its pixel position in
 	// the reprojected composite (the exact inverse of DrawComposite's ScreenToRay).
-	// Used by SDK::W2S while the composite is active so ESP / overlays land on top
+	// Used by SDK::W2S after the composite has actually painted so ESP / overlays land on top
 	// of the warped view and track enemies revealed outside the normal 90 cone.
 	// Returns true when the point falls within the on-screen [-1,1] clip bounds.
 	// bAlways fills vScreen with a best-effort direction even when off-screen.
-	bool WorldToScreen(const Vec3& vWorld, Vec3& vScreen, bool bAlways = false);
+	bool WorldToScreen(const Vec3& vWorld, Vec3& vScreen, bool bAlways = false, bool forBounds = false);
+
+	// Pixel distance from screen centre of a ray flAngleDeg off the view axis,
+	// measured horizontally through the warp. False when not presenting or the
+	// angle is outside the lens, so callers keep their rectilinear formula.
+	bool AngleToScreenRadius(float flAngleDeg, float& flRadius);
+
+	// One-line state for the menu: rig, reach, or why the normal view is shown.
+	std::string StatusText() const;
+	// Set each frame by CVisuals::FOV: zoomed views bypass the composite.
+	bool m_bZoomed = false;
+	// Whether the next view will be captured through the cameras, so entity
+	// collection must not cull against the (narrow) engine view.
+	bool WarpsNextView() const { return m_bComposite && !m_bZoomed; }
 
 	void Initialize();
-	void Unload();
+	void Unload(bool finalShutdown);
+	void RetireResource(IMaterial* material, ITexture* texture);
+	// Drains due retired resources outside a rendered view (menu, loading).
+	void ServiceRetired();
 
-	// True while we are re-rendering the scene into a face RT. Glow and the
-	// camera window skip themselves during the capture pass; chams deliberately
-	// do NOT (they must be baked into the faces or the composite covers them).
+	// Disposal telemetry for the debug overlay. A drain is "deferred" when the
+	// material system still exposes a queued context after Lock(); after
+	// RETIRE_FALLBACK_STREAK consecutive deferrals (or at final shutdown),
+	// textures and materials at least RETIRE_FALLBACK_AGE frames old are
+	// released on the main thread, the same rule CMaterials uses. Static meshes
+	// are only destroyed through a locked, unqueued context.
+	struct RetireStats
+	{
+		unsigned attempts = 0, drained = 0, deferred = 0, fallback = 0, streak = 0;
+		unsigned destroyedMeshes = 0, releasedTextures = 0, releasedMaterials = 0;
+	} m_retireStats;
+	static constexpr unsigned RETIRE_SAFE_AGE = 8;
+	static constexpr unsigned RETIRE_FALLBACK_AGE = 16;
+	static constexpr unsigned RETIRE_FALLBACK_STREAK = 4;
+
+	// True while we are re-rendering the scene into a face RT. Glow and chams
+	// render into the capture. Auxiliary cameras are separate passes.
 	bool m_bDrawing = false;
 
 	// True while capturing a non-front cube face with FlexFOVCheapPeriphery on.
@@ -189,16 +290,26 @@ public:
 	// cvars (eyes/flex/jiggle/LOD) around them.
 	bool m_bCheapFace = false;
 
+	bool m_bEligibleView = false;
+	int m_targetW[FACE_COUNT] = {}, m_targetH[FACE_COUNT] = {};
 	int m_iFaceW = 0, m_iFaceH = 0; // face RT resolution (cube: square, W == H)
 
 	// Frustum of the face currently being captured (valid while m_bDrawing):
-	// world-space forward of the face camera and its half-diagonal angle in
-	// radians. Glow uses these to skip entities the face can't see. The cos/sin
-	// of that angle are cached alongside so FaceCanSee's per-entity angular test
-	// expands cos(half+slack) algebraically instead of calling cos()/asin().
-	Vec3 m_vCaptureFwd = {};
-	float m_flCaptureHalfAngle = 0.f;
-	float m_flCaptureHalfCos = 1.f, m_flCaptureHalfSin = 0.f;
+	// the face camera's world basis and its symmetric half-tangents, i.e. the
+	// exact shape FaceCanSee culls entities against.
+	//
+	// This used to be a single half-diagonal cone. A cone circumscribing a
+	// rectangular frustum is a poor fit for the shapes tight faces produces: a
+	// 64x124 deg side face's cone admits 77% more solid angle than the frustum
+	// itself, and every entity it wrongly admits costs the chams / glow face
+	// passes 2+ model draws each. The per-axis reciprocals below turn the plane
+	// test into 3 dots and 2 compares - cheaper than the cone was, since that
+	// needed a length, a divide and two square roots per call.
+	Vec3 m_vCaptureFwd = {}, m_vCaptureRight = {}, m_vCaptureUp = {};
+	float m_flCaptureTanX = 0.f, m_flCaptureTanY = 0.f;
+	// 1/sqrt(1+tan^2) per axis: scales the raw plane dot into a true world
+	// distance, so the caller's extent is a radius in units.
+	float m_flCaptureInvX = 1.f, m_flCaptureInvY = 1.f;
 
 	// True when DrawComposite actually repainted the screen this paint, so
 	// DrawViewmodel knows the viewmodels need re-drawing on top.
@@ -216,14 +327,12 @@ public:
 	// glow / screen effects can skip work the composite would paint over anyway.
 	bool m_bReplacingView = false;
 
-	// Which cube faces the current composite mesh actually samples (recorded when
-	// the mesh is rebuilt). CaptureGlobe skips rendering the rest - e.g. BACK is
-	// never sampled below ~180 fov, UP/DOWN often aren't at moderate fov.
+	// Canonical demand computed BEFORE capture, independent of target availability.
 	bool m_bFaceNeeded[FACE_COUNT] = { true, true, true, true, true, true };
 
 	// Per-face capture snapshot: the world-space view basis the face was last
 	// rendered with, plus its capture frame. With staggering (FlexFOVStagger)
-	// peripheral faces refresh round-robin instead of every frame; DrawComposite
+	// peripheral faces refresh by age, coverage and cost instead of every frame; DrawComposite
 	// rotates its sampling rays from the current view frame into each face's
 	// capture frame, which is exact for camera rotation (no parallax), so stale
 	// faces stay world-aligned and only translation/animation lag. Invalid until
@@ -255,25 +364,21 @@ public:
 		float m_flTanX = 0.f, m_flTanY = 0.f;
 	};
 	FaceFrustum m_tFaceCapFrustum[FACE_COUNT] = {};
-	// Bumped whenever a capture latches a different frustum than the face held
-	// before; part of the composite's mesh cache key (stale UVs otherwise).
-	unsigned int m_uFrustumGen = 0;
-
-	// Wanted capture rects, written by the composite's mesh build (param-keyed
-	// "ideal" assignment against the canonical full faces) and consumed by the
-	// next CaptureGlobe: per face, the tangent-space bounds (canonical face
-	// frame, tx = right/fwd, ty = up/fwd) of every mesh vertex that samples it,
-	// already margin-expanded and quantized. Invalid = no vertex lands on the
-	// face at these params - capture the full face if it's captured at all.
+	// Current plan's padded, quantized capture bounds on canonical faces.
+	// Computed from ideal triangle assignment before choosing any captures.
 	float m_flWantX0[FACE_COUNT] = {}, m_flWantX1[FACE_COUNT] = {};
 	float m_flWantY0[FACE_COUNT] = {}, m_flWantY1[FACE_COUNT] = {};
 	bool m_bWantValid[FACE_COUNT] = {};
-	// Forces the next mesh build to recompute the wanted rects even when the
-	// projection params are unchanged (set on Initialize: rig/size rebuilds
-	// invalidate them without necessarily changing any param).
+	// The same bounds BEFORE the margin and quantization above - the region the
+	// mesh genuinely samples. The margin exists to absorb view rotation and
+	// small rect moves between refreshes, so "does this face still need an
+	// off-schedule recapture" has to be asked about what is actually sampled,
+	// not about the padded rect (which cannot survive any rotation at all,
+	// since both sides carry the same padding).
+	float m_flNeedX0[FACE_COUNT] = {}, m_flNeedX1[FACE_COUNT] = {};
+	float m_flNeedY0[FACE_COUNT] = {}, m_flNeedY1[FACE_COUNT] = {};
+	// Forces the pre-capture plan to rebuild even when projection inputs match.
 	bool m_bWantDirty = true;
-	// Round-robin position over the non-keystone faces for the stagger schedule.
-	int m_iStaggerCursor = 0;
 
 	// Main-thread cost of the last frame's passes, for the FlexFOVDebug overlay
 	// (the scene passes are CPU-bound on submission, so main-thread ms is the
@@ -290,7 +395,7 @@ public:
 	int m_iCaptureFace = -1;
 	int m_nFaceModelsFrame[FACE_COUNT] = {}; // model draws per face last frame
 	int m_nW2SFrame = 0;         // composite WorldToScreen calls last frame
-	bool m_bAutoStaggerFront = false; // fps-driven front-stagger engaged
+	float m_flW2SFrameMs = 0.f;  // and their time (debug overlay only)
 
 	// Composite mesh stats: triangles per face bucket, dynamic-mesh chunks
 	// drawn, the bucket-rebuild share of the composite cost this frame, and a
@@ -340,7 +445,7 @@ public:
 	// Per-frame snapshot of the exact projection inputs used to build the
 	// composite this frame. WorldToScreen must read the identical values so ESP /
 	// overlays stay pixel-aligned with the warp. Eye/angles are latched in
-	// CaptureGlobe (from the real view setup); fov/aspect/strength in DrawComposite.
+	// CaptureGlobe (from the real view setup); projection inputs in PrepareProjection.
 	Vec3 m_vEyeOrigin = {};
 	Vec3 m_vViewAngles = {};
 	// View basis derived from m_vViewAngles, cached once per frame in CaptureGlobe

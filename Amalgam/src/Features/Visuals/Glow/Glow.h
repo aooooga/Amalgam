@@ -65,7 +65,7 @@ private:
 	IMaterial* m_pFlexBlurY = nullptr;
 	IMaterialVar* m_pFlexBloomAmount = nullptr;
 	int m_iFlexW = 0, m_iFlexH = 0;         // created (scaled) buffer dims
-	int m_iFlexBaseW = 0, m_iFlexBaseH = 0; // dims the caller asked for, pre-GlowResolution
+	double m_nextFlexAttempt = 0.0;
 
 
 
@@ -123,6 +123,7 @@ public:
 	// FlexFOV support: renders the glow outlines into the currently-bound cube
 	// face RT during a capture pass (face camera matrices active), so outlines
 	// are baked into the faces and warped by the composite like the scene.
+	bool NeedsFlexBuffers() const;
 	void InitFlexBuffers(int iW, int iH);
 	void UnloadFlexBuffers();
 	void RenderOnFlexFace();

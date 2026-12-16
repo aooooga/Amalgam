@@ -231,7 +231,8 @@ void CGlow::Store(CTFPlayer* pLocal)
 			continue;
 
 		if (pGroup->m_tGlow() && !pEntity->IsWearableVM()
-			&& SDK::IsOnScreen(pEntity, pEntity->IsBaseCombatWeapon() || pEntity->IsWearable()))
+			// Collection precedes the next view. Let the face pass test its own frustum.
+			&& (F::FlexFOV.WarpsNextView() || SDK::IsOnScreen(pEntity, pEntity->IsBaseCombatWeapon() || pEntity->IsWearable())))
 			m_mEntities[pGroup->m_tGlow].emplace_back(pEntity, GetGlowColor(pEntity, pGroup->m_tGlow, pLocal));
 
 		if (pEntity->IsPlayer() && pEntity != pLocal && pGroup->m_iBacktrack & BacktrackEnum::Enabled && pGroup->m_tBacktrackGlow()
@@ -364,6 +365,13 @@ void CGlow::RenderSecond()
 	}
 }
 
+bool CGlow::NeedsFlexBuffers() const
+{
+	// World batches may register later during this same view.
+	return !m_mEntities.empty() || !m_mWorld.empty() || Vars::Aimbot::Healing::HealRadiusGlowConnect.Value()
+		|| Vars::Aimbot::Healing::HealRadiusGlowDisconnect.Value();
+}
+
 void CGlow::InitFlexBuffers(int iW, int iH)
 {
 	// GlowResolution scales these like the screen buffers; face glow already has
@@ -371,11 +379,20 @@ void CGlow::InitFlexBuffers(int iW, int iH)
 	const float flScale = std::clamp(Vars::Misc::Game::GlowResolution.Value, 0.3f, 1.5f);
 	const int iSW = std::max(int(iW * flScale), 64);
 	const int iSH = std::max(int(iH * flScale), 64);
-	if (m_pFlexBuffer1 && iSW == m_iFlexW && iSH == m_iFlexH)
+	if (m_pFlexBuffer1 && m_pFlexBuffer2 && m_pFlexHalo && m_pFlexBlurX && m_pFlexBlurY
+		&& iSW == m_iFlexW && iSH == m_iFlexH)
 		return;
+
+	const double now = SDK::PlatFloatTime();
+	if (now < m_nextFlexAttempt) return;
 	UnloadFlexBuffers();
-	m_iFlexBaseW = iW;
-	m_iFlexBaseH = iH;
+	m_nextFlexAttempt = now + 0.4;
+	static unsigned int generation = 0;
+	++generation;
+	const std::string tex1 = std::format("FlexFOVGlow1_g{}", generation);
+	const std::string tex2 = std::format("FlexFOVGlow2_g{}", generation);
+	I::MaterialSystem->BeginRenderTargetAllocation();
+
 	m_iFlexW = iSW;
 	m_iFlexH = iSH;
 
@@ -387,7 +404,7 @@ void CGlow::InitFlexBuffers(int iW, int iH)
 	{
 		ITexture*& pBuffer = i ? m_pFlexBuffer2 : m_pFlexBuffer1;
 		pBuffer = I::MaterialSystem->CreateNamedRenderTargetTextureEx(
-			i ? "FlexFOVGlow2" : "FlexFOVGlow1",
+			i ? tex2.c_str() : tex1.c_str(),
 			m_iFlexW, m_iFlexH,
 			RT_SIZE_LITERAL,
 			IMAGE_FORMAT_RGB888,
@@ -395,26 +412,46 @@ void CGlow::InitFlexBuffers(int iW, int iH)
 			TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT | TEXTUREFLAGS_EIGHTBITALPHA,
 			CREATERENDERTARGETFLAGS_HDR
 		);
-		pBuffer->IncrementReferenceCount();
+		if (pBuffer) pBuffer->IncrementReferenceCount();
+	}
+
+	if (IsErrorTexture(m_pFlexBuffer1) || IsErrorTexture(m_pFlexBuffer2)
+		|| m_pFlexBuffer1->GetActualWidth() != m_iFlexW || m_pFlexBuffer1->GetActualHeight() != m_iFlexH
+		|| m_pFlexBuffer2->GetActualWidth() != m_iFlexW || m_pFlexBuffer2->GetActualHeight() != m_iFlexH)
+	{
+		I::MaterialSystem->EndRenderTargetAllocation();
+		UnloadFlexBuffers();
+		m_nextFlexAttempt = now + 0.4;
+		return;
 	}
 
 	{
 		KeyValues* kv = new KeyValues("UnlitGeneric");
-		kv->SetString("$basetexture", "FlexFOVGlow1");
+		kv->SetString("$basetexture", tex1.c_str());
 		kv->SetString("$additive", "1");
-		m_pFlexHalo = F::Materials.Create("FlexFOVGlowHalo", kv);
+		m_pFlexHalo = F::Materials.Create(std::format("FlexFOVGlowHalo_g{}", generation).c_str(), kv);
 	}
 	{
 		KeyValues* kv = new KeyValues("BlurFilterX");
-		kv->SetString("$basetexture", "FlexFOVGlow1");
-		m_pFlexBlurX = F::Materials.Create("FlexFOVGlowBlurX", kv);
+		kv->SetString("$basetexture", tex1.c_str());
+		m_pFlexBlurX = F::Materials.Create(std::format("FlexFOVGlowBlurX_g{}", generation).c_str(), kv);
 	}
 	{
 		KeyValues* kv = new KeyValues("BlurFilterY");
-		kv->SetString("$basetexture", "FlexFOVGlow2");
-		m_pFlexBlurY = F::Materials.Create("FlexFOVGlowBlurY", kv);
-		m_pFlexBloomAmount = m_pFlexBlurY->FindVar("$bloomamount", nullptr);
+		kv->SetString("$basetexture", tex2.c_str());
+		m_pFlexBlurY = F::Materials.Create(std::format("FlexFOVGlowBlurY_g{}", generation).c_str(), kv);
+		bool found = false;
+		auto amount = !IsErrorMaterial(m_pFlexBlurY) ? m_pFlexBlurY->FindVar("$bloomamount", &found, false) : nullptr;
+		m_pFlexBloomAmount = found ? amount : nullptr;
 	}
+	I::MaterialSystem->EndRenderTargetAllocation();
+	if (IsErrorMaterial(m_pFlexHalo) || IsErrorMaterial(m_pFlexBlurX) || IsErrorMaterial(m_pFlexBlurY))
+	{
+		UnloadFlexBuffers();
+		m_nextFlexAttempt = now + 0.4;
+	}
+	else
+		m_nextFlexAttempt = 0.0;
 }
 
 void CGlow::UnloadFlexBuffers()
@@ -423,10 +460,9 @@ void CGlow::UnloadFlexBuffers()
 	{
 		if (*ppMat)
 		{
-			// Through F::Materials.Remove so the m_mMatList entry is erased too -
-			// a raw release leaves a dangling pointer there, and the
-			// CMaterial_Uncache hook blocks teardown for listed materials.
-			F::Materials.Remove(*ppMat);
+			// Share face retirement; the eventual Materials.Remove also clears
+			// the material registry used by CMaterial_Uncache.
+			F::FlexFOV.RetireResource(*ppMat, nullptr);
 			*ppMat = nullptr;
 		}
 	}
@@ -436,13 +472,12 @@ void CGlow::UnloadFlexBuffers()
 	{
 		if (*ppTex)
 		{
-			(*ppTex)->DecrementReferenceCount();
-			(*ppTex)->DeleteIfUnreferenced();
+			F::FlexFOV.RetireResource(nullptr, *ppTex);
 			*ppTex = nullptr;
 		}
 	}
 	m_iFlexW = m_iFlexH = 0;
-	m_iFlexBaseW = m_iFlexBaseH = 0;
+	m_nextFlexAttempt = 0.0;
 }
 
 // Runs the full glow pipeline against the currently-bound FlexFOV face RT.
@@ -453,10 +488,6 @@ void CGlow::UnloadFlexBuffers()
 // stencil mask lands in the face RT's own depth-stencil.
 void CGlow::RenderOnFlexFace()
 {
-	// Pick up GlowResolution changes: re-run the init with the caller's original
-	// dims (InitFlexBuffers early-outs when the scaled dims are unchanged).
-	if (m_pFlexBuffer1 && m_iFlexBaseW && m_iFlexBaseH)
-		InitFlexBuffers(m_iFlexBaseW, m_iFlexBaseH);
 
 	if (m_mEntities.empty() && m_mWorld.empty())
 		return;
@@ -471,7 +502,9 @@ void CGlow::RenderOnFlexFace()
 	// halo blits upscale them into the face RT (fw x fh). Face-sized buffers cost
 	// ~3x the fill for no visible gain on a low-frequency outline.
 	const int bw = m_iFlexW, bh = m_iFlexH;
-	const int fw = F::FlexFOV.m_iFaceW, fh = F::FlexFOV.m_iFaceH;
+	const int face = F::FlexFOV.m_iCaptureFace;
+	if (face < 0 || face >= CFlexFOV::FACE_COUNT) return;
+	const int fw = F::FlexFOV.m_targetW[face], fh = F::FlexFOV.m_targetH[face];
 	if (fw <= 0 || fh <= 0)
 		return;
 
@@ -568,7 +601,7 @@ void CGlow::RenderOnFlexFace()
 // the entity and world loops above.
 void CGlow::FlexFaceEnd(const Glow_t& tGlow, IMatRenderContext* pRenderContext, int bw, int bh, int fw, int fh)
 {
-	if (tGlow.Blur)
+	if (tGlow.Blur && m_pFlexBloomAmount)
 	{
 		m_pFlexBloomAmount->SetFloatValue(tGlow.Blur);
 
@@ -605,7 +638,7 @@ void CGlow::FlexFaceEnd(const Glow_t& tGlow, IMatRenderContext* pRenderContext, 
 		pRenderContext->DrawScreenSpaceRectangle(m_pFlexHalo, iSide, 0, fw, fh, 0.f, 0.f, bw - 1, bh - 1, bw, bh);
 		pRenderContext->DrawScreenSpaceRectangle(m_pFlexHalo, 0, iSide, fw, fh, 0.f, 0.f, bw - 1, bh - 1, bw, bh);
 	}
-	if (tGlow.Blur)
+	if (tGlow.Blur && m_pFlexBloomAmount)
 		pRenderContext->DrawScreenSpaceRectangle(m_pFlexHalo, 0, 0, fw, fh, 0.f, 0.f, bw - 1, bh - 1, bw, bh);
 
 	pRenderContext->SetStencilEnable(false);

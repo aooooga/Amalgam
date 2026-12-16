@@ -9,6 +9,7 @@
 #include "../../Visuals/Groups/Groups.h"
 #include "../../Players/PlayerUtils.h"
 #include "../../Spectate/Spectate.h"
+#include "../../Visuals/FlexFOV/FlexFOV.h"
 #include "../../Resolver/Resolver.h"
 #include "../../Visuals/Visuals.h"
 #include "../../Misc/Misc.h"
@@ -27,15 +28,17 @@ static void InitDescriptions()
 	auto Add = [&](const void* p, const char* s) { m[p] = s; };
 
 	// Flex FOV cluster
-	Add(&Vars::Visuals::UI::FlexFOVStrength, "How strongly the wide-angle Flex FOV lens warps the view. 0 = off, 1 = default, higher exaggerates the fisheye.");
-	Add(&Vars::Visuals::UI::FlexFOVTransition, "The FOV range over which the flat center blends into the warped edges. Lower = a smaller flat sweet-spot.");
-	Add(&Vars::Visuals::UI::FlexFOVStereographic, "Use stereographic (conformal) projection instead of the default. Keeps shapes locally round at the cost of more edge stretch.");
-	Add(&Vars::Visuals::UI::FlexFOVVertStereo, "Apply the stereographic curve on the vertical axis too, not just horizontally.");
-	Add(&Vars::Visuals::UI::FlexFOVComposite, "Composite the warped edge passes back over the main view instead of replacing it.");
-	Add(&Vars::Visuals::UI::FlexFOVSkipMainView, "Skip re-rendering the flat center view when Flex FOV owns the whole frame. Cheaper; disable if the center looks wrong.");
-	Add(&Vars::Visuals::UI::FlexFOVQuality, "Internal render scale for the Flex FOV edge passes. Below 1 trades edge sharpness for frame time.");
-	Add(&Vars::Visuals::UI::FlexFOVStagger, "Spread the extra Flex FOV face passes across multiple frames to cut per-frame cost. Higher = cheaper but more edge lag.");
-	Add(&Vars::Visuals::UI::FlexFOVStaggerFront, "Include the forward-facing pass in the stagger rotation instead of always drawing it every frame.");
+	Add(&Vars::Visuals::UI::FlexFOVStrength, "Panini and radial compression. 1 is the standard lens. Compression is limited near a fold to keep the picture upright.");
+	Add(&Vars::Visuals::UI::FlexFOVTransition, "FOV band for the Panini to Mercator blend. The start is limited to 175 degrees and the end to 340.");
+	Add(&Vars::Visuals::UI::FlexFOVStereographic, "Use the radial lens at every pitch. Strength 1 is stereographic. Extreme angles are limited to keep the corners projectable.");
+	Add(&Vars::Visuals::UI::FlexFOVVertStereo, "Blend toward radial projection when looking up or down. Full radial mode takes priority.");
+	Add(&Vars::Visuals::UI::FlexFOVComposite, "Display the wide-angle image. FOV 0 selects 140 degrees. Positive values below 90 use 90.");
+	Add(&Vars::Visuals::UI::FlexFOVSkipMainView, "Skip the underlying main scene after validating the composite. Disable to keep the normal scene underneath.");
+	Add(&Vars::Visuals::UI::FlexFOVQuality, "Render scale for all cameras. Small polar strips can use half-size textures.");
+	Add(&Vars::Visuals::UI::FlexFOVStagger, "Maximum scheduled peripheral passes per frame. Lower spreads refreshes over more frames; 0 refreshes every needed face. Coverage and staleness can force extra passes.");
+	Add(&Vars::Visuals::UI::FlexFOVStaggerFront, "With staggering enabled, allow the primary camera to refresh every other frame when coverage permits.");
+	Add(&Vars::Visuals::UI::FlexFOVPeripheryInterval, "Minimum frames between refreshes of any one edge pass. 1 = every rotation slot; higher cuts the number of scene passes per frame outright, at the cost of that many frames of movement lag at the screen edges. Fast turns still force a refresh.");
+	Add(&Vars::Visuals::UI::FlexFOVCaptureBudget, "CPU time allowance for peripheral refreshes, estimated from recent capture costs. 0 disables the time limit. Missing coverage, camera movement and old captures override this limit.");
 
 	// Exploits
 	Add(&Vars::Misc::Exploits::PureBypass, "Defeat sv_pure so custom/replacement game files load on pure servers.");
@@ -75,10 +78,11 @@ static void InitDescriptions()
 	Label(&Vars::Misc::Game::GlowResolution, "Glow buffer resolution");
 	Label(&Vars::Visuals::UI::FlexFOVStagger, "Stagger passes");
 	Label(&Vars::Visuals::UI::FlexFOVStaggerFront, "Stagger front pass");
+	Label(&Vars::Visuals::UI::FlexFOVPeripheryInterval, "Periphery interval");
 	Label(&Vars::Visuals::UI::FlexFOVTightFaces, "Tight face culling");
 	Label(&Vars::Visuals::UI::FlexFOVCheapPeriphery, "Cheap periphery");
 	Label(&Vars::Visuals::UI::FlexFOVCheapSky, "Cheap sky");
-	Label(&Vars::Visuals::UI::FlexFOVQuality, "Edge render scale");
+	Label(&Vars::Visuals::UI::FlexFOVQuality, "Render scale");
 	Label(&Vars::Doubletap::Warp, "Warp (teleport)");
 }
 
@@ -1376,10 +1380,13 @@ void CMenu::MenuVisuals(int iTab)
 
 						SubGroup("Performance");
 						FSliderRow(Vars::Visuals::UI::FlexFOVStagger);
+						FSliderRow(Vars::Visuals::UI::FlexFOVPeripheryInterval);
+						FSliderRow(Vars::Visuals::UI::FlexFOVCaptureBudget);
 						FToggleGrid({
 							&Vars::Visuals::UI::FlexFOVStaggerFront,
 							&Vars::Visuals::UI::FlexFOVCheapPeriphery,
 							&Vars::Visuals::UI::FlexFOVCheapSky,
+							&Vars::Visuals::UI::FlexFOVSkipMainView,
 						});
 
 						SubGroup("Projection");
@@ -1390,6 +1397,9 @@ void CMenu::MenuVisuals(int iTab)
 						});
 					}
 					PopTransparent(1, 1);
+					// Live state, so a fallback to the normal view is never silent.
+					FText(F::FlexFOV.StatusText().c_str());
+					FToggleRow(Vars::Visuals::UI::FlexFOVDebug);
 				} EndSection();
 				if (Section("Thirdperson", 8))
 				{

@@ -380,7 +380,8 @@ void CChams::Store(CTFPlayer* pLocal)
 		// after interpolation, so the highlight matches the rendered model.
 		const bool bTarget = pGroup->m_tTargetChams(false);
 		if ((bChams || bTarget) && !pEntity->IsWearableVM()
-			&& SDK::IsOnScreen(pEntity, pEntity->IsBaseCombatWeapon() || pEntity->IsWearable()))
+			// Collection precedes the next view. Let the face pass test its own frustum.
+			&& (F::FlexFOV.WarpsNextView() || SDK::IsOnScreen(pEntity, pEntity->IsBaseCombatWeapon() || pEntity->IsWearable())))
 			AddEntity(pEntity, bChams ? &pGroup->m_tChams : nullptr, 0, bTarget ? &pGroup->m_tTargetChams : nullptr);
 
 		if (pEntity->IsPlayer() && pEntity != pLocal && pGroup->m_iBacktrack & BacktrackEnum::Enabled && pGroup->m_tBacktrackChams(false)

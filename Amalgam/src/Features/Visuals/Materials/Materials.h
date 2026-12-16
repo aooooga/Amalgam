@@ -26,7 +26,7 @@ class CMaterials
 {
 public:
 	void LoadMaterials();
-	void UnloadMaterials();
+	void UnloadMaterials(bool finalShutdown = true);
 	void ReloadMaterials();
 
 	IMaterial* Create(char const* szName, KeyValues* pKV);

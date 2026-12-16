@@ -1164,6 +1164,7 @@ void CSentryRange::Update(CTFPlayer* pLocal)
 			tCache.m_iCursor = 0;
 		}
 
+		tCache.m_iIndex = pEntity->entindex();
 		tCache.m_bFrozen = bCarried;
 		tCache.m_bEnemy = bEnemy;
 		tCache.m_bLocal = bLocal;
@@ -1180,8 +1181,30 @@ void CSentryRange::Update(CTFPlayer* pLocal)
 			tCache.m_bPlayerInside = trace.fraction == 1.f;
 		}
 	}
+	// A sentry that stopped being enumerated this frame either went dormant
+	// (left our PVS - "unloaded") or was destroyed. Migrated entries are already
+	// in mNewCache (their cells were moved out, leaving these empty); a genuinely
+	// dropped one still holds its full traced grid. Keep that grid frozen where
+	// the sentry stood - so the carpet stays on the ground while the sentry is
+	// merely unloaded - and only retire it once the entity is truly gone. Looking
+	// the index back up in the client list is dormancy-safe: dormant entities stay
+	// in the list, a destroyed (or index-reused) one no longer matches the key.
 	for (auto& [pEntity, tCache] : m_mCache)
-		RetireMeshes(tCache); // dropped entries; migrated (moved-from) ones are a no-op
+	{
+		if (mNewCache.contains(pEntity)) // migrated: lives on in mNewCache already
+			continue;
+		auto pCur = I::ClientEntityList->GetClientEntity(tCache.m_iIndex);
+		bool bStillThere = pCur && pCur->As<CBaseEntity>() == pEntity && pCur->As<CBaseEntity>()->IsSentrygun();
+		if (bStillThere && tCache.m_bComplete)
+		{
+			tCache.m_bFrozen = true;
+			tCache.m_bPlayerInside = false;
+			tCache.m_bDraw = !flMaxDist || vLocalEye.DistTo(tCache.m_vEye) < flMaxDist;
+			mNewCache[pEntity] = std::move(tCache);
+		}
+		else
+			RetireMeshes(tCache); // destroyed, or never finished building: let it go
+	}
 	m_mCache = std::move(mNewCache);
 
 	// spend the trace budget: unfinished grids first, then grids due a

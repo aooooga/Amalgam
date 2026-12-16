@@ -10,22 +10,14 @@
 // its VPROF node string ("CViewRender::ViewDrawScene", single xref).
 MAKE_SIGNATURE(CViewRender_ViewDrawScene, "client.dll", "4C 8B DC 49 89 5B ? 55 56 57 41 54 41 55 41 56 41 57 48 83 EC ? 48 8B 35 ? ? ? ? 45 33 FF 8B 9C 24", 0x0);
 
-// The scene-stripped (replaced) main pass zeroes the draw cvars, but those only
-// gate the *draw* half of the scene: the engine still pays the CPU-side setup
-// every frame - BuildWorldLists BSP traversal, renderable list building over
-// the PVS, water reflection/refraction view setup - because all of it runs in
-// ViewDrawScene before any r_draw* check. Since the composite repaints every
-// pixel anyway, cut the whole scene off here. Everything RenderView does around
-// it (HUD paint, which draws the composite) still runs.
-//
-// Face captures (m_bDrawing) call RenderView's original directly and land here
-// with m_bReplacingView false, so they render normally.
+// Submit the staged image before omitting the main scene. If this hook
+// never runs or the viewport changed, the ordinary render stays enabled.
 MAKE_HOOK(CViewRender_ViewDrawScene, S::CViewRender_ViewDrawScene(), void,
 	void* rcx, bool bDrew3dSkybox, int nSkyboxVisible, const CViewSetup& view, int nClearFlags, int viewID, bool bDrawViewModel, int baseDrawFlags, void* pCustomVisibility)
 {
 	DEBUG_RETURN(CViewRender_ViewDrawScene, rcx, bDrew3dSkybox, nSkyboxVisible, view, nClearFlags, viewID, bDrawViewModel, baseDrawFlags, pCustomVisibility);
 
-	if (F::FlexFOV.m_bReplacingView)
+	if (viewID == VIEW_MAIN && F::FlexFOV.TryReplaceScene(view))
 	{
 		F::FlexFOV.m_bSceneSkipped = true;
 		return;
@@ -126,6 +118,8 @@ MAKE_HOOK(CViewRender_RenderView, U::Memory.GetVirtual(I::ViewRender, 6), void,
 	Perf::Tracker.SetEnabled(Vars::Debug::ProcessTracker.Value || Vars::Debug::AutoVprof.Value);
 	Perf::Tracker.EndFrame();
 
+	F::FlexFOV.m_bPaintedComposite = F::FlexFOV.m_replacePending = false;
+
 	// A clean screenshot (and unload) must always render the plain view with no
 	// composite/overlays; do that and bail before any capture work.
 	if (SDK::CleanScreenshot() || G::Unload)
@@ -145,16 +139,8 @@ MAKE_HOOK(CViewRender_RenderView, U::Memory.GetVirtual(I::ViewRender, 6), void,
 	// paint that runs it happens inside CALL_ORIGINAL below). The viewmodel is
 	// screen-anchored and its bones are set up from this frame's eye, so it must
 	// render with this frame's view too.
-	F::FlexFOV.m_tViewSetup = tView;
-	F::FlexFOV.m_bViewSetupValid = true;
+	F::FlexFOV.BeginView(tView, whatToDraw);
 
-	// When the FlexFOV composite owns the frame it repaints every pixel from the
-	// captured faces, so the scene part of the main pass is pure wasted work.
-	// The pass itself must still run - the in-game HUD paint (which draws the
-	// composite) happens inside it - so instead of skipping CALL_ORIGINAL we run
-	// it with the scene-draw cvars zeroed (and the ViewDrawScene hook cutting
-	// the scene's CPU-side setup out entirely), making the redundant render
-	// near-free.
 	// Capture BEFORE the main pass. The composite is drawn from the HUD paint,
 	// which runs *inside* the main pass' CALL_ORIGINAL below - so capturing after
 	// it meant every composited frame was built from faces (and an eye/angle
@@ -164,30 +150,30 @@ MAKE_HOOK(CViewRender_RenderView, U::Memory.GetVirtual(I::ViewRender, 6), void,
 	// faces, the composite, W2S and the viewmodel all this frame's.
 	// The extra scene passes. Their inclusive time is mostly engine rendering we
 	// asked for, so read inclms here against vprof's scene nodes.
+	const double flCaptureStart = SDK::PlatFloatTime();
 	PROF_CALL("FlexFOV::CaptureGlobe", Perf::GROUP_SCENE, F::FlexFOV.CaptureGlobe(rcx, tView));
 
+	F::FlexFOV.m_flCaptureMs = float((SDK::PlatFloatTime() - flCaptureStart) * 1000.0);
 	F::FlexFOV.m_flSceneMs = 0.f;
 	F::FlexFOV.m_bSceneSkipped = false;
 	const double flMainStart = SDK::PlatFloatTime();
-	if (F::FlexFOV.ShouldReplaceView())
+	F::FlexFOV.StageComposite();
+	F::FlexFOV.m_replacePending = F::FlexFOV.ShouldReplaceView();
 	{
-		F::FlexFOV.BeginCheapMainView();
-		// The scene-stripped pass leaves nothing for bloom/tonemap to sample;
-		// skip that chain too (the composite repaints every pixel from the face
-		// captures, which carry their own consistent exposure).
-		CViewSetup tCheap = tView;
-		tCheap.m_bDoBloomAndToneMapping = false;
-		CALL_ORIGINAL(rcx, tCheap, nClearFlags, whatToDraw);
-		F::FlexFOV.EndCheapMainView();
-		F::FlexFOV.m_bMainPassCheap = true;
-	}
-	else
-	{
+		struct MainViewScope
+		{
+			~MainViewScope()
+			{
+				F::FlexFOV.m_replacePending = false;
+				if (F::FlexFOV.m_bReplacingView) F::FlexFOV.EndCheapMainView();
+			}
+		} scope;
 		CALL_ORIGINAL(rcx, tView, nClearFlags, whatToDraw);
-		F::FlexFOV.m_bMainPassCheap = false;
+		F::FlexFOV.m_bMainPassCheap = F::FlexFOV.m_bSceneSkipped;
 	}
 	F::FlexFOV.m_flMainPassMs = float((SDK::PlatFloatTime() - flMainStart) * 1000.0);
 
+	F::FlexFOV.FinishView();
 	PROF_CALL("CameraWindow::RenderView", Perf::GROUP_SCENE, F::CameraWindow.RenderView(rcx, tView));
 	PROF_CALL("RearView::Capture", Perf::GROUP_SCENE, F::RearView.Capture(rcx, tView));
 }

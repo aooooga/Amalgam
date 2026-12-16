@@ -14,7 +14,7 @@
 IMaterial* CMaterials::Create(char const* szName, KeyValues* pKV)
 {
 	IMaterial* pMaterial = I::MaterialSystem->CreateMaterial(szName, pKV);
-	m_mMatList[pMaterial];
+	if (pMaterial) m_mMatList[pMaterial];
 	return pMaterial;
 }
 
@@ -267,25 +267,25 @@ void CMaterials::LoadMaterials()
 	m_bLoaded = true;
 }
 
-void CMaterials::UnloadMaterials()
+void CMaterials::UnloadMaterials(bool finalShutdown)
 {
 	m_bLoaded = false;
 
 	for (auto& tMaterial : m_mMaterials | std::views::values)
 		Remove(tMaterial.m_pMaterial);
 	m_mMaterials.clear();
-	m_mMatList.clear();
+	if (finalShutdown) m_mMatList.clear();
 
 	F::Glow.Unload();
 	F::CameraWindow.Unload();
-	F::FlexFOV.Unload();
+	F::FlexFOV.Unload(finalShutdown);
 	F::RearView.Unload();
 	F::SentryRange.Unload();
 }
 
 void CMaterials::ReloadMaterials()
 {
-	UnloadMaterials();
+	UnloadMaterials(false);
 
 	LoadMaterials();
 }

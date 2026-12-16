@@ -1,6 +1,7 @@
 #include "FlexFOV.h"
 
 #include "../Materials/Materials.h"
+#include "../../Spectate/Spectate.h"
 #include "../Glow/Glow.h"
 #include "../CameraWindow/CameraWindow.h"
 #include "../RearView/RearView.h"
@@ -35,13 +36,12 @@ static constexpr float FLEXFOV_REF_FACE_FOV = 95.f;
 // up/down faces at high fov.
 static constexpr float FLEXFOV_WIDE_FOV_V = 145.f;
 
-static constexpr float FLEXFOV_DEG2RAD = 3.14159265f / 180.f;
+using namespace FlexProjection;
 
 // Tight face frusta (see FaceFrustum in the header). MARGIN is added around
 // the sampled region on every side before capturing: it's what keeps a stale
 // (staggered) face's content valid while the camera rotates between refreshes
-// - even without stagger a face is one frame old by the time the composite
-// samples it. 8 deg covers ~300 deg/s flicks over the couple-frame windows the
+// - fresh captures already share the current eye and view. 8 deg covers ~300 deg/s flicks over the couple-frame windows the
 // stagger schedule allows. QUANT snaps the rect's sides outward to a coarse
 // angular grid so the capture frustum is stable frame-to-frame (a jittering
 // frustum would force a recapture + mesh rebuild every frame).
@@ -51,118 +51,23 @@ static constexpr float FLEXFOV_TIGHT_QUANT_DEG = 4.f;
 static float CurrentFov()
 {
 	float flFovX = Vars::Visuals::UI::FieldOfView.Value;
-	if (flFovX < 90.f)
+	if (!std::isfinite(flFovX) || flFovX <= 0.f)
 		flFovX = 140.f;
-	return std::min(flFovX, 360.f);
+	return std::clamp(flFovX, 90.f, 360.f);
 }
 
-// Yaw of the two wide faces. Face half-width is 65deg; keep a 5deg containment
-// margin inside it, so each face reaches fov/2 with room for boundary triangles.
+// Reserve five degrees at the outer edge. At the end of the wide
+// range, trade up to two degrees for better top/bottom seam coverage.
 static float WideYawDeg(float flFovX)
 {
-	return std::max(0.f, flFovX * 0.5f - 60.f);
+	const float reserve = std::clamp((flFovX - 232.f) * 0.25f, 0.f, 2.f);
+	return std::max(0.f, flFovX * 0.5f - 60.f - reserve);
 }
-
-static inline float Dot3(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-
-// --- Projection tiers (ported from flex-fov's screen_to_ray) --------------------
-// The original never renders one projection at full strength on its own: the
-// composite cross-fades rectilinear -> Panini -> Mercator as fov rises, with a
-// fast-in ease (1-(1-t)^2). The rectilinear fade-in runs from 90 up to the
-// transition start; the Mercator fade runs across the transition band itself.
-// Original boundaries: 160 - 300, player-tunable via FlexFOVTransition.
 
 static void TransitionBand(float& flLo, float& flHi)
 {
-	flLo = std::clamp(Vars::Visuals::UI::FlexFOVTransition.Value.Min, 90.f, 360.f);
-	flHi = std::clamp(Vars::Visuals::UI::FlexFOVTransition.Value.Max, flLo, 360.f);
-}
-
-// flex-fov's tier easing: fast in, level off.
-static float TierEase(float t)
-{
-	t = std::clamp(t, 0.f, 1.f);
-	return 1.f - (1.f - t) * (1.f - t);
-}
-
-// Weight of the Panini/vertical-stereo (hybrid) tier at this fov: 0 at 90 (pure
-// rectilinear), easing to 1 at the transition start, easing back to 0 at the
-// transition end (pure Mercator). The vertical-stereo pitch blend is scaled by
-// this envelope so looking straight up converges to the same projection the
-// horizon shows at high fov, instead of popping to full stereographic.
-static float HybridWeight(float flFovXDeg, float flLo, float flHi)
-{
-	if (flFovXDeg >= flHi)
-		return 0.f;
-	if (flFovXDeg >= flLo)
-		return 1.f - TierEase((flFovXDeg - flLo) / std::max(flHi - flLo, 1e-3f));
-	if (flFovXDeg <= 90.f)
-		return 0.f;
-	return TierEase((flFovXDeg - 90.f) / std::max(flLo - 90.f, 1e-3f));
-}
-
-// Blend two ray directions and renormalize (the mix() of the flex-fov shader).
-static Vec3 NormMix(const Vec3& a, const Vec3& b, float t)
-{
-	Vec3 m(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
-	const float flLen = std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
-	if (flLen > 1e-6f) { m.x /= flLen; m.y /= flLen; m.z /= flLen; }
-	return m;
-}
-
-// --- Radial ("round") Panini projection ------------------------------------------
-// The Panini compression applied radially symmetrically instead of only around
-// the vertical axis: plane radius r(theta) = (d+1)*sin(theta)/(d+cos(theta)) for
-// a ray theta off-axis. At d = 1 this is exactly stereographic (2*tan(theta/2)),
-// the projection the original flex-fov blends toward when pitching; for any
-// other d its central magnification matches PaniniRay's with the same d, so the
-// horizon <-> zenith transition never visibly changes zoom or warp strength.
-// Scaled like PaniniRay/MercatorRay so sx = +-1 lands exactly on lon = +-fov/2
-// along the horizontal axis. Native frame here: forward = +z (callers negate z
-// per the flex-fov convention).
-
-// Largest usable ray angle: r diverges at cos(theta) = -d, and for d > 1 it
-// peaks (stops being invertible) at cos(theta) = -1/d; stay just short of both.
-// (At d = 1 this reproduces the old stereographic near-360 clamp.)
-static float RadialMaxHalfAngle(float d)
-{
-	const float flLimit = std::max(-d, d > 1.f ? -1.f / d : -1.f);
-	return std::acos(std::clamp(flLimit + 0.0015f, -1.f, 1.f));
-}
-
-static float RadialForwardR(float flTheta, float d)
-{
-	return (d + 1.f) * std::sin(flTheta) / (d + std::cos(flTheta));
-}
-
-static float RadialPlaneScale(float flFovXDeg, float d)
-{
-	const float flHalf = std::min(flFovXDeg * FLEXFOV_DEG2RAD * 0.5f, RadialMaxHalfAngle(d));
-	return RadialForwardR(flHalf, d);
-}
-
-// The forward radial ray (RadialRayScaled, defined with the other *Scaled
-// helpers below) takes a pre-resolved plane scale; the fov-only RadialPlaneScale
-// is hoisted into the RayCtx so it isn't recomputed per vertex.
-
-static bool RadialForwardScreen(float fx, float fy, float fz, float flFovXDeg, float d, float& sx, float& sy)
-{
-	const float flTheta = std::acos(std::clamp(fz, -1.f, 1.f));
-	if (flTheta >= RadialMaxHalfAngle(d))
-		return false;
-	const float flScale = RadialPlaneScale(flFovXDeg, d);
-	if (flScale < 1e-6f)
-		return false;
-	const float flLen = std::sqrt(fx * fx + fy * fy);
-	if (flLen < 1e-6f)
-	{
-		sx = sy = 0.f; // exactly on-axis (the anti-axis was rejected above)
-		return true;
-	}
-	const float r = RadialForwardR(flTheta, d) / flScale;
-	sx = fx / flLen * r;
-	sy = fy / flLen * r;
-	return true;
+	flLo = std::clamp(Vars::Visuals::UI::FlexFOVTransition.Value.Min, 90.f, 175.f);
+	flHi = std::clamp(Vars::Visuals::UI::FlexFOVTransition.Value.Max, flLo, 340.f);
 }
 
 // Radial-projection blend factor for the current frame: 1 with the full-
@@ -200,10 +105,6 @@ static float MaxStereoBlend(float flFovX)
 	return HybridWeight(flFovX, flLo, flHi);
 }
 
-// Full inverse projection, defined below (the tier structure needs the Panini /
-// Mercator helpers that follow); UseWideRig walks the screen border through it.
-static Vec3 ScreenToRay(float sx, float sy, float flFovXDeg, float flStrength, float flStereo, float flLo, float flHi);
-
 // The wide rig covers up to 2*(yaw+65) = 260 horizontally (capped 245 for
 // margin), but the screen corners also need vertical room: at a face's edge
 // its vertical reach shrinks to atan(tan(72.5)*cos(65)) ~ 57.5deg of latitude,
@@ -225,22 +126,20 @@ static bool UseWideRig(float flFovX, float flAspect)
 
 	float flLo, flHi;
 	TransitionBand(flLo, flHi);
-	const float flStrength = Vars::Visuals::UI::FlexFOVStrength.Value;
+	const float flStrength = std::clamp(Vars::Visuals::UI::FlexFOVStrength.Value, 0.f, 2.f);
 	const float flMaxStereo = MaxStereoBlend(flFovX);
+	const bool radialOnly = Vars::Visuals::UI::FlexFOVStereographic.Value;
+	static bool wasRadialOnly = false;
 
-	// The border walk below is ~130 transcendental-heavy ScreenToRay calls and
-	// runs several times per frame (ShouldReplaceView / CaptureGlobe /
-	// DrawComposite all consult the rig), but every input only changes when a
-	// slider or toggle moves - cache the verdict. flMaxStereo folds the stereo
-	// toggles in.
+	// Cache the border walk until a lens or aspect input changes.
 	static bool s_bResult = false;
 	static float s_flFov = -1.f, s_flAspect = -1.f, s_flStrength = -1.f;
 	static float s_flLo = -1.f, s_flHi = -1.f, s_flMaxStereo = -1.f;
 	if (flFovX == s_flFov && flAspect == s_flAspect && flStrength == s_flStrength
-		&& flLo == s_flLo && flHi == s_flHi && flMaxStereo == s_flMaxStereo)
+		&& flLo == s_flLo && flHi == s_flHi && flMaxStereo == s_flMaxStereo && radialOnly == wasRadialOnly)
 		return s_bResult;
 	s_flFov = flFovX; s_flAspect = flAspect; s_flStrength = flStrength;
-	s_flLo = flLo; s_flHi = flHi; s_flMaxStereo = flMaxStereo;
+	s_flLo = flLo; s_flHi = flHi; s_flMaxStereo = flMaxStereo; wasRadialOnly = radialOnly;
 	s_bResult = false;
 
 	const float flYaw = WideYawDeg(flFovX) * FLEXFOV_DEG2RAD;
@@ -266,6 +165,8 @@ static bool UseWideRig(float flFovX, float flAspect)
 		return false;
 	};
 
+	const auto base = MakeRayCtx(flFovX, flStrength, 0.f, flLo, flHi, flAspect);
+	const auto peak = MakeRayCtx(flFovX, flStrength, std::ceil(flMaxStereo * 64.f) / 64.f, flLo, flHi, flAspect);
 	const int nSamples = 64; // walk the [-1,1]^2 screen border
 	for (int i = 0; i < nSamples; i++)
 	{
@@ -276,330 +177,14 @@ static bool UseWideRig(float flFovX, float flAspect)
 		else if (t < 6.f) { cx = 5.f - t;  cy = -1.f; }       // bottom edge
 		else              { cx = -1.f;     cy = t - 7.f; }    // left edge
 
-		if (!Contained(ScreenToRay(cx, cy / flAspect, flFovX, flStrength, 0.f, flLo, flHi)))
+		if (!radialOnly && !Contained(ScreenToRay(cx, cy / flAspect, base)))
 			return false;
 		if (flMaxStereo > 0.f
-			&& !Contained(ScreenToRay(cx, cy / flAspect, flFovX, flStrength, flMaxStereo, flLo, flHi)))
+			&& !Contained(ScreenToRay(cx, cy / flAspect, peak)))
 			return false;
 	}
 	s_bResult = true;
 	return true;
-}
-
-// --- Inverse projection math (ported from shaunlebron/flex-fov flex.fs) ------
-// Coordinate frame: forward = +z, right = +x, up = +y, then z is negated so the
-// front face looks down -z (matching the flex-fov camera-frame convention).
-
-static Vec3 LatLonToRay(float flLat, float flLon)
-{
-	// cos(flLat) was evaluated twice; hoist it. (Per-vertex via Mercator/Panini.)
-	const float flCosLat = std::cos(flLat);
-	return Vec3(
-		std::sin(flLon) * flCosLat,
-		std::sin(flLat),
-		std::cos(flLon) * flCosLat
-	);
-}
-
-// Panini inverse with compression parameter d (0 = rectilinear, 1 = Panini,
-// higher = more cylindrical). lenscoord already scaled to the fov.
-static Vec3 PaniniInverse(float x, float y, float d)
-{
-	const float k = x * x / ((d + 1.f) * (d + 1.f));
-	const float dscr = k * k * d * d - (k + 1.f) * (k * d * d - 1.f);
-	const float clon = (-k * d + std::sqrt(dscr)) / (k + 1.f);
-	const float S = (d + 1.f) / (d + clon);
-	const float flLon = std::atan2(x, S * clon);
-	const float flLat = std::atan2(y, S);
-	return LatLonToRay(flLat, flLon);
-}
-
-// The Panini/Mercator inverse rays (PaniniRayScaled / MercatorRayScaled, with
-// the other *Scaled helpers below) take a pre-resolved fov/strength scale hoisted
-// into the RayCtx, so the half-fov cos/sin isn't recomputed per vertex.
-
-// Rectilinear ("standard"), the projection the fov slider fades out of between
-// 90 and the transition start. tan(fov/2) diverges at 180, so the scale fov is
-// clamped: a transition start pushed past ~175 just stops adding rectilinear
-// reach instead of flipping the image.
-static float StandardPlaneScale(float flFovXDeg)
-{
-	return std::tan(std::min(flFovXDeg, 175.f) * FLEXFOV_DEG2RAD * 0.5f);
-}
-
-// Per-build projection constants: everything ScreenToRay needs that depends only
-// on (fov, strength, stereo, lo, hi) - i.e. is identical for every vertex of a
-// mesh build. The ray grid resolves this ONCE and reuses it across all ~4k-9k
-// vertices, hoisting the per-projection tan/sin/cos/acos out of the inner loop
-// (they used to be recomputed per vertex). The *Scaled ray helpers take the
-// resolved scales; the scalar ScreenToRay wrapper feeds the one-off UseWideRig
-// border walk.
-struct RayCtx
-{
-	float m_flFovXDeg = 140.f;
-	float m_flStrength = 1.f;   // Panini/radial compression d
-	float m_flStereo = 0.f;
-	float m_flLo = 160.f, m_flHi = 300.f;
-
-	// Which tier(s) this frame actually needs, and their blend weight.
-	bool  m_bPureMercator = false; // fov >= hi
-	bool  m_bPureStandard = false; // fov <= 90
-	bool  m_bPurePanini = false;   // 90 < fov <= lo with saturated ease
-	bool  m_bPaniniMercator = false; // lo < fov < hi
-	bool  m_bStandardPanini = false; // 90 < fov <= lo, unsaturated
-	float m_flTierW = 0.f;         // blend weight for the mixed tiers
-
-	// Pre-resolved projection scales (each was a transcendental per vertex).
-	float m_flStandardScale = 0.f; // tan(min(fov,175)/2)
-	float m_flPaniniScale = 0.f;   // S*sin(halfLon)
-	float m_flMercScale = 0.f;     // fov/2 rad
-	float m_flRadialScale = 0.f;   // RadialForwardR(min(halfFov, maxHalf), d)
-
-	bool  m_bStereo = false;       // flStereo in (0,1)
-	bool  m_bPureRadial = false;   // flStereo >= 1
-};
-
-static RayCtx MakeRayCtx(float flFovXDeg, float flStrength, float flStereo, float flLo, float flHi)
-{
-	RayCtx c;
-	c.m_flFovXDeg = flFovXDeg;
-	c.m_flStrength = flStrength;
-	c.m_flStereo = flStereo;
-	c.m_flLo = flLo;
-	c.m_flHi = flHi;
-
-	c.m_bPureRadial = flStereo >= 1.f;
-	c.m_bStereo = flStereo > 0.f && flStereo < 1.f;
-
-	// Base-tier selection mirrors BaseRay exactly.
-	if (flFovXDeg >= flHi)
-		c.m_bPureMercator = true;
-	else if (flFovXDeg > flLo)
-	{
-		c.m_bPaniniMercator = true;
-		c.m_flTierW = TierEase((flFovXDeg - flLo) / std::max(flHi - flLo, 1e-3f));
-	}
-	else if (flFovXDeg <= 90.f)
-		c.m_bPureStandard = true;
-	else
-	{
-		const float w = TierEase((flFovXDeg - 90.f) / std::max(flLo - 90.f, 1e-3f));
-		if (w >= 1.f)
-			c.m_bPurePanini = true;
-		else
-		{
-			c.m_bStandardPanini = true;
-			c.m_flTierW = w;
-		}
-	}
-
-	// Resolve only the scales the selected tiers (and stereo) actually use.
-	const bool bNeedStandard = c.m_bPureStandard || c.m_bStandardPanini;
-	const bool bNeedPanini = c.m_bPurePanini || c.m_bStandardPanini || c.m_bPaniniMercator;
-	const bool bNeedMerc = c.m_bPureMercator || c.m_bPaniniMercator;
-	const bool bNeedRadial = c.m_bPureRadial || c.m_bStereo;
-
-	if (bNeedStandard)
-		c.m_flStandardScale = StandardPlaneScale(flFovXDeg);
-	if (bNeedPanini)
-	{
-		const float flLon = flFovXDeg * FLEXFOV_DEG2RAD * 0.5f;
-		const float S = (flStrength + 1.f) / (flStrength + std::cos(flLon));
-		c.m_flPaniniScale = S * std::sin(flLon);
-	}
-	if (bNeedMerc)
-		c.m_flMercScale = flFovXDeg * FLEXFOV_DEG2RAD * 0.5f;
-	if (bNeedRadial)
-		c.m_flRadialScale = RadialPlaneScale(flFovXDeg, flStrength);
-	return c;
-}
-
-// Scaled ray variants: identical math to PaniniRay/MercatorRay/StandardRay/
-// RadialRay but take the already-resolved scale from the RayCtx.
-static Vec3 PaniniRayScaled(float sx, float sy, float d, float flScale)
-{
-	Vec3 vRay = PaniniInverse(sx * flScale, sy * flScale, d);
-	vRay.z = -vRay.z;
-	return vRay;
-}
-
-static Vec3 MercatorRayScaled(float sx, float sy, float flScale)
-{
-	const float flLon = sx * flScale;
-	const float flLat = std::atan(std::sinh(sy * flScale));
-	Vec3 vRay = LatLonToRay(flLat, flLon);
-	vRay.z = -vRay.z;
-	return vRay;
-}
-
-static Vec3 StandardRayScaled(float sx, float sy, float flScale)
-{
-	const float x = sx * flScale;
-	const float y = sy * flScale;
-	const float flInv = 1.f / std::sqrt(x * x + y * y + 1.f);
-	return Vec3(x * flInv, y * flInv, -flInv);
-}
-
-static Vec3 RadialRayScaled(float sx, float sy, float d, float flScale)
-{
-	const float x = sx * flScale;
-	const float y = sy * flScale;
-	const float r = std::sqrt(x * x + y * y);
-	if (r < 1e-6f)
-		return Vec3(0.f, 0.f, -1.f);
-	const float k = r * r / ((d + 1.f) * (d + 1.f));
-	const float dscr = k * k * d * d - (k + 1.f) * (k * d * d - 1.f);
-	const float ct = std::clamp((-k * d + std::sqrt(std::max(dscr, 0.f))) / (k + 1.f), -1.f, 1.f);
-	const float st = std::sqrt(1.f - ct * ct);
-	return Vec3(x / r * st, y / r * st, -ct);
-}
-
-// Tier selection (ported from flex-fov's screen_to_ray): rectilinear at 90
-// easing into Panini by the transition start, easing into Mercator across the
-// transition band, pure Mercator past its end. Every boundary is a smooth
-// eased cross-fade, so dragging the fov slider never visibly changes gears -
-// and at low fov the warp fades toward a normal view like the original.
-// Context form: reads the pre-resolved scales/tier flags from a RayCtx.
-static Vec3 BaseRay(float sx, float sy, const RayCtx& c)
-{
-	if (c.m_bPureMercator)
-		return MercatorRayScaled(sx, sy, c.m_flMercScale);
-	if (c.m_bPaniniMercator)
-		return NormMix(PaniniRayScaled(sx, sy, c.m_flStrength, c.m_flPaniniScale),
-			MercatorRayScaled(sx, sy, c.m_flMercScale), c.m_flTierW);
-	if (c.m_bPureStandard)
-		return StandardRayScaled(sx, sy, c.m_flStandardScale);
-	if (c.m_bPurePanini)
-		return PaniniRayScaled(sx, sy, c.m_flStrength, c.m_flPaniniScale);
-	return NormMix(StandardRayScaled(sx, sy, c.m_flStandardScale),
-		PaniniRayScaled(sx, sy, c.m_flStrength, c.m_flPaniniScale), c.m_flTierW);
-}
-
-// Base (rectilinear/Panini/Mercator) ray blended toward the radial projection
-// by flStereo (0 = base, 1 = pure radial). flStereo arrives already scaled by
-// the fov-tier envelope (CurrentStereoBlend); 1 only ever means the full-
-// stereographic toggle, which bypasses the tiers entirely.
-static Vec3 ScreenToRay(float sx, float sy, const RayCtx& c)
-{
-	if (c.m_bPureRadial)
-		return RadialRayScaled(sx, sy, c.m_flStrength, c.m_flRadialScale);
-	const Vec3 a = BaseRay(sx, sy, c);
-	if (!c.m_bStereo)
-		return a;
-	return NormMix(a, RadialRayScaled(sx, sy, c.m_flStrength, c.m_flRadialScale), c.m_flStereo);
-}
-
-// Thin wrapper keeping the scalar signature for the one-off UseWideRig border
-// walk (builds a context per call - fine, that path is cached by verdict).
-static Vec3 ScreenToRay(float sx, float sy, float flFovXDeg, float flStrength, float flStereo, float flLo, float flHi)
-{
-	return ScreenToRay(sx, sy, MakeRayCtx(flFovXDeg, flStrength, flStereo, flLo, flHi));
-}
-
-// --- Forward projection (inverse of ScreenToRay) -----------------------------
-// Given a ray in the flex-fov native frame (fx = right, fy = up, fz = forward,
-// forward = +z), returns the normalized screen coords (sx, sy) that ScreenToRay
-// consumes (sy is the pre-aspect value, i.e. clip.y / aspect). Mirrors the closed
-// forms in PaniniRay / MercatorRay exactly so the round-trip is the identity.
-
-static bool PaniniForwardScreen(float fx, float fy, float fz, float flFovXDeg, float d, float& sx, float& sy)
-{
-	const float flLon = std::atan2(fx, fz);
-	const float flClon = std::cos(flLon);
-	// S = (d+1)/(d+cos lon) blows up / flips sign as the point swings behind; reject.
-	if (flClon <= -d + 1e-3f)
-		return false;
-	const float flLat = std::asin(std::clamp(fy, -0.9999f, 0.9999f));
-	const float S = (d + 1.f) / (d + flClon);
-	const float lx = S * std::sin(flLon);
-	const float ly = S * std::tan(flLat);
-
-	// flScale exactly as PaniniRay derives it from the half-fov (panini_forward(0,fovx/2).x).
-	const float flHalfLon = flFovXDeg * (3.14159265f / 180.f) * 0.5f;
-	const float Sedge = (d + 1.f) / (d + std::cos(flHalfLon));
-	const float flScale = Sedge * std::sin(flHalfLon);
-	if (flScale < 1e-6f)
-		return false;
-
-	sx = lx / flScale;
-	sy = ly / flScale;
-	return true;
-}
-
-static bool MercatorForwardScreen(float fx, float fy, float fz, float flFovXDeg, float& sx, float& sy)
-{
-	const float flScale = flFovXDeg * (3.14159265f / 180.f) * 0.5f;
-	if (flScale < 1e-6f)
-		return false;
-	const float flLon = std::atan2(fx, fz);
-	const float flLat = std::asin(std::clamp(fy, -0.9999f, 0.9999f));
-	sx = flLon / flScale;
-	sy = std::asinh(std::tan(flLat)) / flScale; // inverse of flLat = atan(sinh(sy*scale))
-	return true;
-}
-
-static bool StandardForwardScreen(float fx, float fy, float fz, float flFovXDeg, float& sx, float& sy)
-{
-	// Rectilinear only covers the front hemisphere.
-	if (fz < 1e-3f)
-		return false;
-	const float flScale = StandardPlaneScale(flFovXDeg);
-	if (flScale < 1e-6f)
-		return false;
-	sx = fx / (fz * flScale);
-	sy = fy / (fz * flScale);
-	return true;
-}
-
-// Blend forward screen-coords, tolerating one side being unprojectable (a point
-// far off-axis can fail one sub-projection while the other still covers it; the
-// tier weights make the surviving side the dominant term in that region).
-static bool LerpScreen(bool bA, float sxA, float syA, bool bB, float sxB, float syB, float t, float& sx, float& sy)
-{
-	if (bA && bB) { sx = sxA + (sxB - sxA) * t; sy = syA + (syB - syA) * t; return true; }
-	if (bA) { sx = sxA; sy = syA; return true; }
-	if (bB) { sx = sxB; sy = syB; return true; }
-	return false;
-}
-
-// Tier selection mirroring BaseRay (blending forward screen-coords is a
-// sub-pixel approximation of inverting the ray-blend; fine for point overlays).
-// Fills the pre-aspect (sx,sy).
-static bool BaseForwardProject(float fx, float fy, float fz, float flFovXDeg, float flStrength, float flLo, float flHi, float& sx, float& sy)
-{
-	if (flFovXDeg >= flHi)
-		return MercatorForwardScreen(fx, fy, fz, flFovXDeg, sx, sy);
-
-	float sxA = 0.f, syA = 0.f, sxB = 0.f, syB = 0.f;
-	if (flFovXDeg > flLo)
-	{
-		const bool bP = PaniniForwardScreen(fx, fy, fz, flFovXDeg, flStrength, sxA, syA);
-		const bool bM = MercatorForwardScreen(fx, fy, fz, flFovXDeg, sxB, syB);
-		return LerpScreen(bP, sxA, syA, bM, sxB, syB,
-			TierEase((flFovXDeg - flLo) / std::max(flHi - flLo, 1e-3f)), sx, sy);
-	}
-	if (flFovXDeg <= 90.f)
-		return StandardForwardScreen(fx, fy, fz, flFovXDeg, sx, sy);
-
-	const float w = TierEase((flFovXDeg - 90.f) / std::max(flLo - 90.f, 1e-3f));
-	const bool bS = w < 1.f && StandardForwardScreen(fx, fy, fz, flFovXDeg, sxA, syA);
-	const bool bP = PaniniForwardScreen(fx, fy, fz, flFovXDeg, flStrength, sxB, syB);
-	return LerpScreen(bS, sxA, syA, bP, sxB, syB, w, sx, sy);
-}
-
-// Forward projection mirroring ScreenToRay's radial blend (same screen-coord
-// lerp approximation as the fov tier bands) so overlays track the warped mesh.
-static bool ForwardProject(float fx, float fy, float fz, float flFovXDeg, float flStrength, float flStereo, float flLo, float flHi, float& sx, float& sy)
-{
-	if (flStereo >= 1.f)
-		return RadialForwardScreen(fx, fy, fz, flFovXDeg, flStrength, sx, sy);
-	if (flStereo <= 0.f)
-		return BaseForwardProject(fx, fy, fz, flFovXDeg, flStrength, flLo, flHi, sx, sy);
-
-	float sxB = 0.f, syB = 0.f, sxR = 0.f, syR = 0.f;
-	const bool bB = BaseForwardProject(fx, fy, fz, flFovXDeg, flStrength, flLo, flHi, sxB, syB);
-	const bool bR = RadialForwardScreen(fx, fy, fz, flFovXDeg, flStrength, sxR, syR);
-	return LerpScreen(bB, sxB, syB, bR, sxR, syR, flStereo, sx, sy);
 }
 
 // Cube-face bases in view-local ray coords (x = right, y = up, forward = -z).
@@ -639,6 +224,20 @@ static int CanonicalRigBases(bool bWide, float flFovX, Vec3 vFwd[], Vec3 vRight[
 		vRight[f] = s_FaceRight[f];
 		vUp[f] = s_FaceUp[f];
 	}
+	// The usual 90-degree sides waste two entire passes on corner slivers
+	// around the wide/cube transition. Keep the front and pull the sides in.
+	// Up/down/back are still available if the actual lens requires them.
+	if (flFovX >= 235.f && flFovX <= 250.f)
+	{
+		const float angle = 76.f * FLEXFOV_DEG2RAD;
+		const float a = std::sin(angle), b = std::cos(angle);
+		for (int f : { CFlexFOV::FACE_LEFT, CFlexFOV::FACE_RIGHT })
+		{
+			const float x = f == CFlexFOV::FACE_LEFT ? -a : a;
+			vFwd[f] = Vec3(x, 0.f, -b);
+			vRight[f] = Vec3(b, 0.f, x);
+		}
+	}
 	return CFlexFOV::FACE_COUNT;
 }
 
@@ -672,7 +271,63 @@ static CFlexFOV::FaceFrustum FrustumFromRect(const Vec3& vFwd, const Vec3& vRigh
 	return tOut;
 }
 
-struct FVert { float x, y, z, u, v; };
+// Small pure helpers are exercised by tools/tests/flexfov_math.py.
+static bool RayCovered(const Vec3& ray, const Vec3& fwd, const Vec3& right, const Vec3& up, float tanX, float tanY)
+{
+	const float z = Dot3(ray, fwd);
+	return z > 0.f && std::fabs(Dot3(ray, right)) <= z * tanX * 0.99f
+		&& std::fabs(Dot3(ray, up)) <= z * tanY * 0.99f;
+}
+
+static bool MustRefresh(bool valid, bool escaped, unsigned int age, unsigned int maxAge, double ageMs, float travelSqr)
+{
+	// Frame age retains the user's interval semantics; wall time and movement
+	// prevent long stalls, teleports and low-FPS motion from reusing ancient views.
+	return !valid || escaped || age > maxAge || ageMs >= 100.0 || travelSqr >= 32.f * 32.f;
+}
+
+// Retry delay after n consecutive allocation failures: 0.4 s doubling to 8 s.
+static double RetryDelay(unsigned failures)
+{
+	return std::min(0.4 * double(1u << std::min(failures > 0 ? failures - 1u : 0u, 5u)), 8.0);
+}
+
+struct RefreshCandidate
+{
+	bool needed = false, forced = false;
+	unsigned int age = 0;
+	double ageMs = 0.0;
+	float share = 0.f, costMs = 1.f;
+};
+
+static void SchedulePeripheral(const RefreshCandidate* faces, int count, int budget, unsigned int interval,
+	float budgetMs, bool* capture)
+{
+	int remaining = budget;
+	float spent = 0.f;
+	for (int i = 1; i < count; ++i)
+	{
+		capture[i] = faces[i].needed && (budget <= 0 || faces[i].forced);
+		if (capture[i]) { --remaining; spent += faces[i].costMs; }
+	}
+	// Required coverage is never suppressed by either optional-work budget.
+	while (remaining-- > 0)
+	{
+		int best = -1;
+		double bestScore = -1.0;
+		for (int i = 1; i < count; ++i)
+		{
+			const auto& f = faces[i];
+			if (!f.needed || capture[i] || f.age < interval) continue;
+			if (budgetMs > 0.f && spent + f.costMs > budgetMs) continue;
+			const double score = std::max(f.ageMs, 0.001) * std::max(f.share, 0.01f) / std::max(f.costMs, 0.05f);
+			if (score > bestScore) { bestScore = score; best = i; }
+		}
+		if (best < 0) break;
+		capture[best] = true;
+		spent += faces[best].costMs;
+	}
+}
 
 static const char* s_szFaceNames[CFlexFOV::FACE_COUNT] =
 {
@@ -696,17 +351,18 @@ static Vec3 AnglesFromBasis(const Vec3& vForward, const Vec3& vLeft, const Vec3&
 // The frustum is the caller's (possibly tightened) one; the RT stays full size
 // regardless - a narrower frustum in the same RT just means denser texels,
 // and per the resolution testing GPU fill is free (the cost is CPU per pass).
-void CFlexFOV::RenderFace(void* rcx, const CViewSetup& pViewSetup, int iFace, const Vec3& vAngles, float flFovX, float flAspect)
+bool CFlexFOV::RenderFace(void* rcx, const CViewSetup& pViewSetup, int iFace, const Vec3& vAngles, float flFovX, float flAspect)
 {
 	ITexture* pTexture = m_pFaceTextures[iFace];
-	if (!pTexture)
-		return;
+	if (!pTexture || !m_pFaceMaterials[iFace])
+		return false;
 
 	CViewSetup tViewSetup = pViewSetup;
 	tViewSetup.x = 0;
 	tViewSetup.y = 0;
-	tViewSetup.width = m_iFaceW;
-	tViewSetup.height = m_iFaceH;
+	tViewSetup.width = tViewSetup.m_nUnscaledWidth = m_targetW[iFace];
+	tViewSetup.height = tViewSetup.m_nUnscaledHeight = m_targetH[iFace];
+	tViewSetup.m_nUnscaledX = tViewSetup.m_nUnscaledY = 0;
 	tViewSetup.m_flAspectRatio = flAspect;
 	tViewSetup.fov = flFovX;
 	tViewSetup.angles = vAngles;
@@ -718,6 +374,8 @@ void CFlexFOV::RenderFace(void* rcx, const CViewSetup& pViewSetup, int iFace, co
 	tViewSetup.m_bDoBloomAndToneMapping = false;
 
 	auto pRenderContext = I::MaterialSystem->GetRenderContext();
+	if (!pRenderContext)
+		return false;
 	pRenderContext->PushRenderTargetAndViewport();
 	pRenderContext->SetRenderTarget(pTexture);
 
@@ -726,28 +384,23 @@ void CFlexFOV::RenderFace(void* rcx, const CViewSetup& pViewSetup, int iFace, co
 
 	pRenderContext->PopRenderTargetAndViewport();
 	pRenderContext->Release();
+	return true;
 }
 
-// Only claim to replace the main view when the composite is on AND everything it
-// needs to paint a full-screen result exists; otherwise the caller must still
+// Only replace the main view after every demanded face captured successfully; otherwise the caller must still
 // render the normal view or the frame would be left blank. The GetLocal check
 // mirrors the Paint-hook gate: if it fails there, DrawComposite never runs and a
 // scene-stripped main pass would leave a stale frame under the HUD.
 bool CFlexFOV::ShouldReplaceView()
 {
-	if (!m_bComposite
+	if (!m_staged || !m_bComposite || !m_bFrameReady || !m_bEligibleView || m_bRecovery
 		|| !Vars::Visuals::UI::FlexFOVSkipMainView.Value
 		|| !m_pFaceTextures[FACE_FRONT] || !m_pFaceMaterials[FACE_FRONT]
 		|| !I::EngineClient->IsInGame()
 		|| !H::Entities.GetLocal())
 		return false;
 
-	// CaptureGlobe already ran for this frame; if it was mid-rebuild-debounce it
-	// left the rig mismatched, the composite will skip drawing, and the main view
-	// must render normally or the screen would show a stale frame under the HUD.
-	bool bWide; int iW, iH;
-	ComputeRig(bWide, iW, iH);
-	return bWide == m_bWideRig && iW == m_iFaceW && iH == m_iFaceH;
+	return true;
 }
 
 // Scene-draw cvars zeroed for the cheap main pass. All are plain render gates
@@ -777,6 +430,42 @@ static ConVar* SceneCvar(int i)
 	return s_pSceneCvars[i];
 }
 
+void CFlexFOV::BeginView(const CViewSetup& view, int flags)
+{
+	m_replacePending = m_staged = m_bFrameReady = m_bPaintedComposite = false;
+	m_eFallback = FB_NONE;
+	AdvanceRetireTick();
+	m_bEligibleView = (flags & RENDERVIEW_DRAWHUD) && !view.m_bOrtho
+		&& !view.m_bOffCenter && !view.m_bViewToProjectionOverride && view.m_eStereoEye == STEREO_EYE_MONO
+		&& !view.m_bRenderToSubrectOfLargerScreen && view.x == 0 && view.y == 0;
+	m_tViewSetup = view;
+	m_bViewSetupValid = (flags & RENDERVIEW_DRAWVIEWMODEL) != 0;
+	if (m_bComposite && m_bViewSetupValid)
+	{
+		static auto vm = H::ConVars.FindVar("r_drawviewmodel");
+		static auto ent = H::ConVars.FindVar("r_drawentities");
+		m_bViewSetupValid = (!vm || vm->GetInt()) && (!ent || ent->GetInt())
+			&& (!F::Spectate.HasTarget() || I::EngineClient->IsHLTV());
+	}
+	m_flCaptureMs = m_flMeshBuildMs = m_flViewmodelMs = m_flCompositeMs = 0.f;
+	m_nFacesCaptured = m_nCompChunks = 0;
+	for (auto& cost : m_flFaceMs) cost = 0.f;
+}
+
+void CFlexFOV::FinishView()
+{
+	// Name the first stage that kept the composite off screen this frame.
+	if (m_bComposite && !m_bPaintedComposite)
+		Fallback(!m_bFrameReady ? FB_CAPTURE : m_staged ? FB_PAINT : FB_STAGE);
+	m_eLastFallback = m_bComposite && !m_bPaintedComposite ? m_eFallback : FB_NONE;
+	m_replacePending = m_staged = false;
+	// After a lost paint, keep the full scene until we see a complete paint again.
+	if (m_bComposite) m_bRecovery = !m_bPaintedComposite;
+	m_lastFrame = { m_flCaptureMs, m_flCompositeMs, m_flMeshBuildMs, m_flViewmodelMs,
+		m_flMainPassMs, m_flSceneMs, m_bMainPassCheap, m_bSceneSkipped };
+	m_bFrameReady = false;
+}
+
 void CFlexFOV::BeginCheapMainView()
 {
 	m_bReplacingView = true;
@@ -785,7 +474,7 @@ void CFlexFOV::BeginCheapMainView()
 		if (auto pVar = SceneCvar(i))
 		{
 			s_iSavedSceneCvars[i] = pVar->GetInt();
-			pVar->SetValue(0);
+			if (s_iSavedSceneCvars[i]) pVar->SetValue(0);
 		}
 	}
 }
@@ -794,7 +483,7 @@ void CFlexFOV::EndCheapMainView()
 {
 	for (int i = 0; i < SCENE_CVAR_COUNT; i++)
 	{
-		if (auto pVar = SceneCvar(i))
+		if (auto pVar = SceneCvar(i); pVar && s_iSavedSceneCvars[i])
 			pVar->SetValue(s_iSavedSceneCvars[i]);
 	}
 	m_bReplacingView = false;
@@ -827,17 +516,255 @@ void CFlexFOV::SnapshotProfFrame()
 	memset(m_nFaceModelsAccum, 0, sizeof(m_nFaceModelsAccum));
 	m_nW2SFrame = m_nW2SAccum;
 	m_nW2SAccum = 0;
+	m_flW2SFrameMs = m_flW2SAccumMs;
+	m_flW2SAccumMs = 0.f;
+}
+
+CFlexFOV::LensKey CFlexFOV::CurrentLensKey(float flAspect) const
+{
+	LensKey key;
+	key.fov = CurrentFov();
+	key.aspect = flAspect;
+	key.strength = Vars::Visuals::UI::FlexFOVStrength.Value;
+	TransitionBand(key.lo, key.hi);
+	key.radial = Vars::Visuals::UI::FlexFOVStereographic.Value;
+	key.vertical = Vars::Visuals::UI::FlexFOVVertStereo.Value;
+	return key;
+}
+
+std::string CFlexFOV::StatusText() const
+{
+	static const char* s_szReasons[FB_COUNT] =
+	{
+		"", "not in game", "unsupported view", "zoomed", "resizing", "lens plan rejected",
+		"render targets unavailable", "camera capture missing", "mesh outside capture",
+		"composite incomplete", "viewport mismatch", "not presented",
+	};
+	if (!m_bComposite)
+		return "Off";
+	if (m_eLastFallback != FB_NONE)
+		return std::format("Normal view: {}", s_szReasons[m_eLastFallback]);
+	return std::format("{} rig, {:.0f} deg reach{}", m_bWideRig ? "Wide" : "Cube", m_displayFov,
+		m_bWideRejected ? " (wide rig rejected for one lens)" : "");
+}
+
+bool CFlexFOV::AngleToScreenRadius(float flAngleDeg, float& flRadius)
+{
+	if (!Presenting() || !std::isfinite(flAngleDeg) || flAngleDeg <= 0.f)
+		return false;
+	const float a = flAngleDeg * FLEXFOV_DEG2RAD;
+	float sx = 0.f, sy = 0.f;
+	// Forward-positive frame: x = right, z = forward.
+	if (!ForwardProject(Vec3(std::sin(a), 0.f, std::cos(a)), m_tLens, sx, sy, &m_tLensLut) || !std::isfinite(sx))
+		return false;
+	flRadius = std::fabs(sx) * 0.5f * H::Draw.m_nScreenW;
+	return true;
+}
+
+bool CFlexFOV::PrepareProjection(float flAspect)
+{
+	const float flFovX = CurrentFov();
+	const float flStrength = std::clamp(Vars::Visuals::UI::FlexFOVStrength.Value, 0.f, 2.f);
+	const float flStereo = std::round(CurrentStereoBlend(m_vViewAngles.x, flFovX) * 64.f) / 64.f;
+	float flLo, flHi;
+	TransitionBand(flLo, flHi);
+	const bool bStaggerFront = Vars::Visuals::UI::FlexFOVStaggerFront.Value;
+	if (!std::isfinite(flAspect) || flAspect < 0.25f || !std::isfinite(flStrength)
+		|| !std::isfinite(flStereo) || !std::isfinite(flLo) || !std::isfinite(flHi))
+		return false;
+	if (!m_bWantDirty && flFovX == m_flFovX && flStrength == m_flStrength
+		&& flStereo == m_flStereoBlend && flAspect == m_flAspect
+		&& flLo == m_flTierLo && flHi == m_flTierHi && bStaggerFront == m_bPlanStaggerFront)
+		return m_bPlanValid;
+	m_bPlanValid = false;
+	m_bWantDirty = false;
+	m_flFovX = flFovX; m_flStrength = flStrength; m_flStereoBlend = flStereo;
+	m_flAspect = flAspect; m_flTierLo = flLo; m_flTierHi = flHi;
+	m_bPlanStaggerFront = bStaggerFront;
+	Vec3 vCanFwd[FACE_COUNT], vCanRight[FACE_COUNT], vCanUp[FACE_COUNT];
+	float flHalfW, flHalfH;
+	const int nFaces = CanonicalRigBases(m_bWideRig, flFovX, vCanFwd, vCanRight, vCanUp, flHalfW, flHalfH);
+	int iPriority[FACE_COUNT] = { FACE_FRONT, FACE_LEFT, FACE_RIGHT, FACE_UP, FACE_DOWN, FACE_BACK };
+	if (m_bWideRig)
+		for (int f = 0; f < nFaces; ++f) iPriority[f] = f;
+	const float flFullTanX = std::tan(flHalfW), flFullTanY = std::tan(flHalfH);
+	const int nGrid = flFovX > 250.f ? 96 : 64;
+	const int nSide = nGrid + 1;
+	// Per-vertex rays and clip positions. Param-keyed only (never depend on
+	// the capture bases), so they survive the per-frame bucket rebuilds
+	// staggering causes while the camera turns.
+	for (float& share : m_flFaceShare) share = 0.f;
+	auto& vRays = m_vPlanRays;
+	{
+		// Resolve every fov/strength/stereo-only projection scale once, then
+		// reuse across all nSide^2 vertices (was a fistful of transcendentals
+		// per vertex).
+		m_tLens = MakeRayCtx(flFovX, flStrength, flStereo, flLo, flHi, flAspect);
+		// The old table belongs to the old lens; start over (built later).
+		m_tLensLut.Begin(m_tLens);
+		vRays.resize(nSide * nSide);
+		const float flInvAspect = 1.f / flAspect;
+		for (int j = 0; j < nSide; j++)
+		{
+			const float cy = (-1.f + 2.f * j / nGrid) * flInvAspect;
+			for (int i = 0; i < nSide; i++)
+			{
+				const float cx = -1.f + 2.f * i / nGrid;
+				vRays[j * nSide + i] = ScreenToRay(cx, cy, m_tLens);
+				const Vec3& r = vRays[j * nSide + i];
+				if (!std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.z) || Dot3(r, r) < 0.99f) return false;
+			}
+		}
+		// Finite rays can still be mirrored or folded. Along the centre row
+		// and column the view angle must strictly increase with the screen
+		// coordinate; wrapping the step keeps a 360 degree seam valid.
+		const auto Increasing = [&](int first, int stride, bool vertical)
+		{
+			constexpr float flTurn = 2.f * 3.14159265f;
+			float flPrev = 0.f;
+			for (int k = 0; k < nSide; ++k)
+			{
+				const Vec3& r = vRays[first + k * stride];
+				const float a = std::atan2(vertical ? r.y : r.x, -r.z);
+				if (k && !(std::remainder(a - flPrev, flTurn) > 0.f))
+					return false;
+				flPrev = a;
+			}
+			return true;
+		};
+		if (!Increasing(nGrid / 2 * nSide, 1, false) || !Increasing(nGrid / 2, nSide, true))
+			return false;
+	}
+
+	// Assign the current projection to canonical faces before capture. This
+	// demand exists even if a target is missing, and also supplies coverage
+	// bounds when tight captures are disabled.
+
+	{
+		for (int f = 0; f < FACE_COUNT; ++f)
+		{
+			m_mesh[f].Reset();
+			if (f < nFaces) m_vertexMap[f].assign(vRays.size(), -1);
+		}
+		auto& vIdealMask = m_mask;
+		vIdealMask.assign(vRays.size(), 0);
+		for (int f = 0; f < nFaces; f++)
+		{
+			const unsigned char uBit = 1 << f;
+			for (size_t n = 0; n < vRays.size(); n++)
+			{
+				const Vec3& r = vRays[n];
+				const float lz = -Dot3(r, vCanFwd[f]);
+				if (lz < -0.05f
+					&& std::fabs(Dot3(r, vCanRight[f])) <= -lz * flFullTanX * 0.99f
+					&& std::fabs(Dot3(r, vCanUp[f])) <= -lz * flFullTanY * 0.99f)
+					vIdealMask[n] |= uBit;
+			}
+		}
+
+		float flX0[FACE_COUNT], flX1[FACE_COUNT], flY0[FACE_COUNT], flY1[FACE_COUNT];
+		for (int f = 0; f < FACE_COUNT; f++)
+		{
+			flX0[f] = flY0[f] = 1e30f;
+			flX1[f] = flY1[f] = -1e30f;
+		}
+		const auto AccumVert = [&](int iFace, int idx)
+		{
+			const Vec3& r = vRays[idx];
+			const float z = Dot3(r, vCanFwd[iFace]);
+			const float tx = Dot3(r, vCanRight[iFace]) / z;
+			const float ty = Dot3(r, vCanUp[iFace]) / z;
+			m_mesh[iFace].Add(idx, nGrid, m_vertexMap[iFace]);
+			flX0[iFace] = std::min(flX0[iFace], tx); flX1[iFace] = std::max(flX1[iFace], tx);
+			flY0[iFace] = std::min(flY0[iFace], ty); flY1[iFace] = std::max(flY1[iFace], ty);
+		};
+		const auto AccumTri = [&](int a, int b, int c)
+		{
+			const unsigned char uMask = vIdealMask[a] & vIdealMask[b] & vIdealMask[c];
+			int iFace = -1;
+			for (int p = 0; p < nFaces && iFace < 0; p++)
+			{
+				const int f = iPriority[p];
+				if (uMask & (1 << f))
+					iFace = f;
+			}
+			// Never fabricate ownership for a triangle outside every face.
+			if (iFace < 0) return false;
+			m_flFaceShare[iFace] += 1.f / (2.f * nGrid * nGrid);
+			AccumVert(iFace, a); AccumVert(iFace, b); AccumVert(iFace, c);
+			return true;
+		};
+		for (int j = 0; j < nGrid; j++)
+		{
+			for (int i = 0; i < nGrid; i++)
+			{
+				const int v00 = j * nSide + i;
+				if (!AccumTri(v00, v00 + nSide, v00 + nSide + 1)
+					|| !AccumTri(v00, v00 + nSide + 1, v00 + 1)) return false;
+			}
+		}
+
+		// Margin + outward quantization per side, in angle space, clamped to
+		// the full face. Margin keeps a stale (staggered) face's content valid
+		// while the camera rotates between refreshes; quantization keeps the
+		// frustum stable so tiny mesh jitter doesn't force recaptures.
+		const auto Widen = [](float flLoTan, float flHiTan, float flHalfDeg, float flMarginDeg, float& flOut0, float& flOut1)
+		{
+			float a0 = std::atan(flLoTan) / FLEXFOV_DEG2RAD - flMarginDeg;
+			float a1 = std::atan(flHiTan) / FLEXFOV_DEG2RAD + flMarginDeg;
+			a0 = std::floor(a0 / FLEXFOV_TIGHT_QUANT_DEG) * FLEXFOV_TIGHT_QUANT_DEG;
+			a1 = std::ceil(a1 / FLEXFOV_TIGHT_QUANT_DEG) * FLEXFOV_TIGHT_QUANT_DEG;
+			flOut0 = std::tan(std::max(a0, -flHalfDeg) * FLEXFOV_DEG2RAD);
+			flOut1 = std::tan(std::min(a1, flHalfDeg) * FLEXFOV_DEG2RAD);
+		};
+		// A primary face refreshed every frame needs only quantization slack.
+		const float flKeyMarginDeg = bStaggerFront ? FLEXFOV_TIGHT_MARGIN_DEG : FLEXFOV_TIGHT_QUANT_DEG;
+		const float flHalfDegW = flHalfW / FLEXFOV_DEG2RAD;
+		const float flHalfDegH = flHalfH / FLEXFOV_DEG2RAD;
+		for (int f = 0; f < FACE_COUNT; f++)
+		{
+			m_bWantValid[f] = f < nFaces && flX1[f] >= flX0[f];
+			if (!m_bWantValid[f])
+				continue;
+			const float flMarginDeg = f == 0 ? flKeyMarginDeg : FLEXFOV_TIGHT_MARGIN_DEG;
+			Widen(flX0[f], flX1[f], flHalfDegW, flMarginDeg, m_flWantX0[f], m_flWantX1[f]);
+			Widen(flY0[f], flY1[f], flHalfDegH, flMarginDeg, m_flWantY0[f], m_flWantY1[f]);
+			// Keep the raw bounds too: CaptureGlobe asks whether the region
+			// actually sampled still fits inside what a face already holds,
+			// and the margin above is exactly the slack that question is
+			// meant to spend.
+			m_flNeedX0[f] = flX0[f]; m_flNeedX1[f] = flX1[f];
+			m_flNeedY0[f] = flY0[f]; m_flNeedY1[f] = flY1[f];
+		}
+	}
+	// Demand is independent of available textures and of the last drawn buckets.
+	for (int f = 0; f < FACE_COUNT; ++f)
+		m_bFaceNeeded[f] = m_bWantValid[f];
+	m_bFaceNeeded[0] = true;
+	const Vec3 edge = ScreenToRay(1.f, 0.f, m_tLens);
+	m_displayFov = 2.f * std::atan2(std::fabs(edge.x), -edge.z) / FLEXFOV_DEG2RAD;
+	++m_uPlanGen;
+	m_bPlanValid = true;
+	return true;
 }
 
 void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 {
-	if (!m_bActive || m_bDrawing || !I::EngineClient->IsInGame())
+	m_bFrameReady = false;
+	m_bPaintedComposite = false;
+	if (m_bDrawing) return;
+	if (!m_vRetired.empty() || !m_vRetiredMeshes.empty())
+		DrainRetired(false);
+	if (!m_bActive)
 		return;
-
-	// Destroy faces retired by an earlier rebuild once they're old enough that
-	// the queued render thread can no longer hold commands referencing them.
-	m_uCaptureFrame++;
-	DrainRetired(false);
+	if (!F::Materials.m_bLoaded || !I::EngineClient->IsInGame() || !H::Entities.GetLocal())
+		return Fallback(FB_NOT_IN_GAME);
+	if (!m_bEligibleView)
+		return Fallback(FB_VIEW);
+	// A scope narrows the engine view far below the lens; show it unwarped.
+	if (m_bZoomed && m_bComposite)
+		return Fallback(FB_ZOOM);
+	++m_uCaptureFrame;
 
 	// If the fov crossed the rig boundary or the quality slider changed the face
 	// size, rebuild the RTs before capturing. Debounced: while the user drags a
@@ -847,35 +774,25 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 	// moment (the composite falls back to the normal view meanwhile).
 	bool bWide; int iW, iH;
 	ComputeRig(bWide, iW, iH);
-	const bool bMismatch = bWide != m_bWideRig || iW != m_iFaceW || iH != m_iFaceH || !m_pFaceTextures[0];
-	static float s_flMismatchStart = -1.f;
+	const bool bMipmaps = std::clamp(Vars::Visuals::UI::FlexFOVQuality.Value, 0.2f, 1.f) > 0.6f;
+	const bool bMismatch = bWide != m_bWideRig || iW != m_iFaceW || iH != m_iFaceH || bMipmaps != m_bMipmaps;
+	const double flNow = SDK::PlatFloatTime();
 	if (!bMismatch)
-		s_flMismatchStart = -1.f;
+		m_flMismatchStart = -1.0;
 	else
 	{
-		const float flNow = static_cast<float>(SDK::PlatFloatTime());
-		if (s_flMismatchStart < 0.f)
-			s_flMismatchStart = flNow;
-		if (flNow - s_flMismatchStart > 0.4f)
+		if (m_flMismatchStart < 0.0 || bWide != m_bPendingWide || iW != m_iPendingW || iH != m_iPendingH || bMipmaps != m_bPendingMipmaps)
 		{
-			// Retire (don't destroy) the old faces: the queued render thread may
-			// still replay this/last frame's commands that bind them. They are
-			// destroyed by DrainRetired a few frames from now. The glow flex
-			// buffers are untouched here - they're screen-sized, so
-			// InitFlexBuffers early-outs, and rebuilding them per rig switch was
-			// pure create/destroy churn on fixed-name RTs.
-			RetireFaces();
-			Initialize();
-			s_flMismatchStart = -1.f;
+			m_flMismatchStart = flNow;
+			m_bPendingWide = bWide; m_iPendingW = iW; m_iPendingH = iH; m_bPendingMipmaps = bMipmaps;
 		}
-		else if (!m_pFaceTextures[0])
-			return; // nothing usable yet; wait out the debounce
-		// else: keep capturing with the old rig until the rebuild fires
+		if (flNow - m_flMismatchStart < 0.4)
+			return Fallback(FB_DEBOUNCE); // Present the normal view; do not capture a rig we cannot display.
+		RetireCompMeshes();
+		RetireFaces();
+		Initialize();
+		m_flMismatchStart = -1.0;
 	}
-	if (!m_pFaceTextures[0])
-		return;
-
-	m_bDrawing = true;
 
 	// Latch the exact eye/angles this composite frame is built from so the forward
 	// projection (WorldToScreen) reprojects overlays with the same view basis, and
@@ -883,6 +800,34 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 	m_vEyeOrigin = pViewSetup.origin;
 	m_vViewAngles = pViewSetup.angles;
 	Math::AngleVectors(m_vViewAngles, &m_vViewFwd, &m_vViewRight, &m_vViewUp);
+	int iScreenW = 0, iScreenH = 0;
+	I::MaterialSystem->GetBackBufferDimensions(iScreenW, iScreenH);
+	if (iScreenW <= 0 || iScreenH <= 0)
+		return Fallback(FB_PLAN);
+	if (!PrepareProjection(float(iScreenW) / iScreenH))
+	{
+		// UseWideRig only samples the border. If the full wide plan fails,
+		// remember this lens and let ComputeRig switch to the cube.
+		if (m_bWideRig)
+		{
+			m_tWideRejected = CurrentLensKey(float(iScreenW) / iScreenH);
+			m_bWideRejected = true;
+		}
+		return Fallback(FB_PLAN);
+	}
+	// Overlay seed table: wait for the plan to settle, then a few rows a frame.
+	if (m_uLutGen != m_uPlanGen)
+	{
+		m_uLutGen = m_uPlanGen;
+		m_uLutWait = LUT_SETTLE_FRAMES;
+	}
+	if (m_uLutWait)
+		--m_uLutWait;
+	else
+		m_tLensLut.Step(LUT_ROWS_PER_FRAME);
+	if (!EnsureFaces())
+		return Fallback(FB_ALLOC);
+
 
 	// (m_tViewSetup for DrawViewmodel is latched at the TOP of the RenderView
 	// hook, from the same setup passed in here - both are this frame's.)
@@ -895,10 +840,27 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 	const int nFaces = CanonicalRigBases(m_bWideRig, CurrentFov(), vCanFwd, vCanRight, vCanUp, flHalfW, flHalfH);
 
 	const bool bTight = m_bComposite && Vars::Visuals::UI::FlexFOVTightFaces.Value;
+	// With the composite off the debug tiles are the only consumer and want every
+	// face live; with it on, only the faces the mesh samples are ever candidates -
+	// so the per-face frustum work below can skip the rest outright.
+	const bool bAllFaces = !m_bComposite;
 	FaceFrustum tWant[FACE_COUNT];
-	bool bFrusChanged[FACE_COUNT] = {};
+	bool bFrusEscaped[FACE_COUNT] = {};
+	// Rotate a ray from the CURRENT view frame into the frame face f was captured
+	// in (the fold DrawComposite uses for stale faces). Ray space is x = right,
+	// y = up, z = -forward, so the round trip is world-ify then project onto the
+	// capture basis. Needed because a face's frustum is stored view-locally: with
+	// the view rotated since the capture, comparing the two view-local frusta
+	// directly compares different world regions.
+	const auto ToCaptureFrame = [&](int f, const Vec3& r)
+	{
+		const Vec3 vWorld = m_vViewRight * r.x + m_vViewUp * r.y - m_vViewFwd * r.z;
+		return Vec3(vWorld.Dot(m_vFaceCapRight[f]), vWorld.Dot(m_vFaceCapUp[f]), -vWorld.Dot(m_vFaceCapFwd[f]));
+	};
 	for (int i = 0; i < nFaces; i++)
 	{
+		if (!bAllFaces && !m_bFaceNeeded[i])
+			continue;
 		if (bTight && m_bWantValid[i])
 			tWant[i] = FrustumFromRect(vCanFwd[i], vCanRight[i], vCanUp[i],
 				m_flWantX0[i], m_flWantX1[i], m_flWantY0[i], m_flWantY1[i]);
@@ -908,15 +870,62 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 			tWant[i].m_flTanX = std::tan(flHalfW);
 			tWant[i].m_flTanY = std::tan(flHalfH);
 		}
-		// A face whose next capture uses a different frustum than its texture
-		// holds must recapture NOW (stagger bypass below): the mesh has already
-		// moved to the new wanted region and the old content doesn't cover it.
-		// Fwd + tangents identify the frustum fully (right/up are derived).
-		bFrusChanged[i] = m_bFaceCapValid[i]
-			&& (std::fabs(tWant[i].m_flTanX - m_tFaceCapFrustum[i].m_flTanX) > 1e-4f
-				|| std::fabs(tWant[i].m_flTanY - m_tFaceCapFrustum[i].m_flTanY) > 1e-4f
-				|| tWant[i].m_vFwd.Dot(m_tFaceCapFrustum[i].m_vFwd) < 0.9999995f);
+		if (!m_bFaceCapValid[i] || (i == FACE_FRONT && !m_bPlanStaggerFront))
+			continue;
+		// Coverage depends on camera rotation even when the local frustum is identical.
+		bFrusEscaped[i] = false;
+		if (m_bWantValid[i])
+		{
+			const auto& cap = m_tFaceCapFrustum[i];
+			for (int corner = 0; corner < 4; ++corner)
+			{
+				const Vec3 ray = vCanFwd[i]
+					+ vCanRight[i] * ((corner & 1) ? m_flNeedX1[i] : m_flNeedX0[i])
+					+ vCanUp[i] * ((corner & 2) ? m_flNeedY1[i] : m_flNeedY0[i]);
+				const Vec3 r = ToCaptureFrame(i, ray);
+				bFrusEscaped[i] |= !RayCovered(r, cap.m_vFwd, cap.m_vRight, cap.m_vUp, cap.m_flTanX, cap.m_flTanY);
+			}
+		}
+
 	}
+
+	// Plan mandatory refreshes first; optional work is ranked by age, visible
+	// screen share and measured submission cost. The millisecond budget is an
+	// estimate (CPU timings), not a GPU deadline.
+	const int iBudget = bAllFaces ? 0 : std::clamp(Vars::Visuals::UI::FlexFOVStagger.Value, 0, 5);
+	const unsigned int uInterval = unsigned(std::clamp(Vars::Visuals::UI::FlexFOVPeripheryInterval.Value, 1, 8));
+	const unsigned int uMaxAge = std::max(8u, uInterval * 2u);
+	RefreshCandidate candidates[FACE_COUNT];
+	bool bCapture[FACE_COUNT] = {};
+	for (int i = 0; i < nFaces; ++i)
+	{
+		auto& c = candidates[i];
+		c.needed = bAllFaces || m_bFaceNeeded[i];
+		c.age = m_uCaptureFrame - m_uFaceCapFrame[i];
+		c.ageMs = (flNow - m_flFaceCapTime[i]) * 1000.0;
+		c.share = m_flFaceShare[i];
+		c.costMs = m_flFaceCostMs[i] > 0.f ? m_flFaceCostMs[i] : 1.f;
+		const Vec3 delta = m_vEyeOrigin - m_vFaceCapOrigin[i];
+		c.forced = MustRefresh(m_bFaceCapValid[i], bFrusEscaped[i], c.age, uMaxAge, c.ageMs, Dot3(delta, delta));
+	}
+	bCapture[0] = candidates[0].needed;
+	if (iBudget > 0 && Vars::Visuals::UI::FlexFOVStaggerFront.Value
+		&& !candidates[0].forced && candidates[0].age < 2)
+		bCapture[0] = false;
+	SchedulePeripheral(candidates, nFaces, iBudget, uInterval,
+		std::max(0.f, Vars::Visuals::UI::FlexFOVCaptureBudget.Value), bCapture);
+
+	if (std::none_of(bCapture, bCapture + nFaces, [](bool draw) { return draw; }))
+	{
+		// Even a fully reused frame still needs current-view UVs.
+		m_bFrameReady = m_bComposite && PrepareMesh();
+		if (m_bComposite && !m_bFrameReady)
+			Fallback(FB_MESH);
+		return;
+	}
+	if (F::Glow.NeedsFlexBuffers())
+		F::Glow.InitFlexBuffers(std::max(iScreenW, 640), std::max(iScreenH, 480));
+	m_bDrawing = true;
 
 	// Per-pass work that's expensive and barely visible in the warp, dropped for
 	// the capture passes only: dynamic entity shadows (CPU per pass), water
@@ -947,54 +956,7 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 		if (auto pVar = s_pCaptureCvars[i])
 		{
 			iSavedCaptureCvars[i] = pVar->GetInt();
-			pVar->SetValue(0);
-		}
-	}
-
-	// Only render the faces the composite mesh actually samples at the current
-	// fov (recorded when the mesh was built). With the composite off the debug
-	// tiles are the only consumer and want every face live; with it on, the
-	// tiles just show whatever the stagger schedule leaves so the debug view
-	// reflects the real capture cost.
-	//
-	// Staggering (FlexFOVStagger > 0): the keystone face 0 (front / wide-right)
-	// refreshes every frame, the remaining needed faces refresh round-robin,
-	// budget per frame. DrawComposite rotation-compensates stale faces from
-	// their latched capture basis, so camera rotation stays exact and only
-	// translation/animation lag a few frames in the periphery. Faces with no
-	// valid capture yet (fresh RTs after a rebuild) and faces that sat unneeded
-	// long enough to hold ancient content are captured unconditionally.
-	const bool bAllFaces = !m_bComposite;
-	const int iBudget = bAllFaces ? 0 : Vars::Visuals::UI::FlexFOVStagger.Value;
-	bool bCapture[FACE_COUNT] = {};
-	for (int i = 0; i < nFaces; i++)
-	{
-		if (!bAllFaces && !m_bFaceNeeded[i])
-			continue;
-		bCapture[i] = i == 0 || iBudget <= 0 || !m_bFaceCapValid[i]
-			|| bFrusChanged[i] || m_uCaptureFrame - m_uFaceCapFrame[i] > 8;
-	}
-	// Front at half rate (FlexFOVStaggerFront): the keystone is the most
-	// expensive face (it sees the action), and rotation compensation keeps
-	// turning smooth while it's stale, so alternate-frame refresh only costs a
-	// frame of animation/translation lag at the crosshair. Never skipped when
-	// invalid (fresh RTs) so rebuild safety is unchanged.
-	m_bAutoStaggerFront = false;
-
-	if (iBudget > 0 && Vars::Visuals::UI::FlexFOVStaggerFront.Value
-		&& bCapture[0] && m_bFaceCapValid[0] && !bFrusChanged[0]
-		&& m_uCaptureFrame - m_uFaceCapFrame[0] < 2)
-		bCapture[0] = false;
-	if (iBudget > 0 && nFaces > 1)
-	{
-		for (int k = 0, nLeft = iBudget; k < nFaces - 1 && nLeft > 0; k++)
-		{
-			const int i = 1 + (m_iStaggerCursor + k) % (nFaces - 1);
-			if (bCapture[i] || !m_bFaceNeeded[i])
-				continue;
-			bCapture[i] = true;
-			if (--nLeft == 0)
-				m_iStaggerCursor = (m_iStaggerCursor + k + 1) % (nFaces - 1);
+			if (iSavedCaptureCvars[i]) pVar->SetValue(0);
 		}
 	}
 
@@ -1018,11 +980,17 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 		s_bCheapFaceCvarsResolved = true;
 	}
 
-	m_flCaptureMs = 0.f;
-	m_nFacesCaptured = 0;
+	// Cheap-face cvars are applied once at the first cheap face and restored
+	// after the loop. Only the front face is ever full quality, and it is
+	// always captured first, so batching changes no pass's settings while
+	// saving a set/restore pair of ConVar writes per extra peripheral face.
+	int iSavedCheapCvars[nCheapFaceCvars] = {};
+	bool bCheapApplied = false, bSkyApplied = false;
+	int iSavedSky = 0;
+	static auto r_3dsky = H::ConVars.FindVar("r_3dsky");
+
 	for (int i = 0; i < nFaces; i++)
 	{
-		m_flFaceMs[i] = 0.f;
 		if (!bCapture[i])
 			continue;
 
@@ -1030,36 +998,37 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 		m_iCaptureFace = i; // attribute this pass's model draws to the face
 
 		// Face camera world basis from the (possibly tightened) frustum; ray
-		// space is x = view-right, y = view-up, z = -view-forward. The per-face
-		// half-diagonal cone (glow / chams cull via FaceCanSee) tightens along
-		// with the frustum, so those passes cull harder too.
+		// space is x = view-right, y = view-up, z = -view-forward. FaceCanSee
+		// culls against this exact frustum, so narrowing a face narrows the
+		// glow / chams per-face passes by the same amount.
 		const auto ToWorld = [&](const Vec3& v) { return m_vViewRight * v.x + m_vViewUp * v.y - m_vViewFwd * v.z; };
 		const Vec3 vWorldFwd = ToWorld(tWant[i].m_vFwd);
-		const Vec3 vAngles = AnglesFromBasis(vWorldFwd, ToWorld(tWant[i].m_vRight) * -1.f, ToWorld(tWant[i].m_vUp));
+		const Vec3 vWorldRight = ToWorld(tWant[i].m_vRight);
+		const Vec3 vWorldUp = ToWorld(tWant[i].m_vUp);
+		const Vec3 vAngles = AnglesFromBasis(vWorldFwd, vWorldRight * -1.f, vWorldUp);
 		m_vCaptureFwd = vWorldFwd;
-		const float flHyp = std::sqrt(
-			tWant[i].m_flTanX * tWant[i].m_flTanX + tWant[i].m_flTanY * tWant[i].m_flTanY);
-		m_flCaptureHalfAngle = std::atan(flHyp);
-		// cos(atan(h)) = 1/sqrt(1+h^2), sin(atan(h)) = h/sqrt(1+h^2). Cached for
-		// FaceCanSee's cos(half+slack) expansion.
-		const float flInvHyp = 1.f / std::sqrt(1.f + flHyp * flHyp);
-		m_flCaptureHalfCos = flInvHyp;
-		m_flCaptureHalfSin = flHyp * flInvHyp;
+		m_vCaptureRight = vWorldRight;
+		m_vCaptureUp = vWorldUp;
+		m_flCaptureTanX = tWant[i].m_flTanX;
+		m_flCaptureTanY = tWant[i].m_flTanY;
+		m_flCaptureInvX = 1.f / std::sqrt(1.f + m_flCaptureTanX * m_flCaptureTanX);
+		m_flCaptureInvY = 1.f / std::sqrt(1.f + m_flCaptureTanY * m_flCaptureTanY);
 
 		// Cheap periphery: every non-front cube face (the wide rig's faces both
 		// cover screen-center regions, so it never applies there).
 		const bool bCheapFace = Vars::Visuals::UI::FlexFOVCheapPeriphery.Value
 			&& !m_bWideRig && i != FACE_FRONT;
 		m_bCheapFace = bCheapFace;
-		int iSavedCheapCvars[nCheapFaceCvars] = {};
-		if (bCheapFace)
+		if (bCheapFace && !bCheapApplied)
 		{
+			bCheapApplied = true;
 			for (int c = 0; c < nCheapFaceCvars; c++)
 			{
 				if (auto pVar = s_pCheapFaceCvars[c])
 				{
 					iSavedCheapCvars[c] = pVar->GetInt();
-					pVar->SetValue(s_tCheapFaceCvars[c].m_iCheap);
+					if (iSavedCheapCvars[c] != s_tCheapFaceCvars[c].m_iCheap)
+						pVar->SetValue(s_tCheapFaceCvars[c].m_iCheap);
 				}
 			}
 		}
@@ -1069,56 +1038,64 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 		// of frame time across faces in vprof) for distant scenery only. Kept
 		// separate from the always-on cheap list: the missing skybox geometry
 		// leaves a visible seam against faces that still draw it.
-		static auto r_3dsky = H::ConVars.FindVar("r_3dsky");
 		const bool bCheapSky = bCheapFace && Vars::Visuals::UI::FlexFOVCheapSky.Value && r_3dsky;
-		int iSavedSky = 0;
-		if (bCheapSky)
+		if (bCheapSky && !bSkyApplied)
 		{
+			bSkyApplied = true;
 			iSavedSky = r_3dsky->GetInt();
-			r_3dsky->SetValue(0);
+			if (iSavedSky) r_3dsky->SetValue(0);
 		}
 
-		RenderFace(rcx, pViewSetup, i, vAngles,
+		const bool bRendered = RenderFace(rcx, pViewSetup, i, vAngles,
 			2.f * std::atan(tWant[i].m_flTanX) / FLEXFOV_DEG2RAD,
 			tWant[i].m_flTanX / std::max(tWant[i].m_flTanY, 1e-4f));
 
-		if (bCheapSky)
-			r_3dsky->SetValue(iSavedSky);
-		if (bCheapFace)
-		{
-			for (int c = 0; c < nCheapFaceCvars; c++)
-			{
-				if (auto pVar = s_pCheapFaceCvars[c])
-					pVar->SetValue(iSavedCheapCvars[c]);
-			}
-		}
 		m_bCheapFace = false;
-		// The face now holds this frame's view basis; latch it so the composite
-		// can rotate rays into this frame when the face goes stale. The frustum
-		// latch is what the composite's containment/UV math reads; when it
-		// changed (or the face is brand new) the mesh cache must rebuild.
-		if (bFrusChanged[i] || !m_bFaceCapValid[i])
-			m_uFrustumGen++;
+		if (!bRendered)
+		{
+			m_bFaceCapValid[i] = false;
+			continue;
+		}
 		m_tFaceCapFrustum[i] = tWant[i];
 		m_vFaceCapFwd[i] = m_vViewFwd;
 		m_vFaceCapRight[i] = m_vViewRight;
 		m_vFaceCapUp[i] = m_vViewUp;
 		m_uFaceCapFrame[i] = m_uCaptureFrame;
+		m_flFaceCapTime[i] = flNow;
+		m_vFaceCapOrigin[i] = m_vEyeOrigin;
 		m_bFaceCapValid[i] = true;
 
 		m_flFaceMs[i] = float((SDK::PlatFloatTime() - flFaceStart) * 1000.0);
-		m_flCaptureMs += m_flFaceMs[i];
+		m_flFaceCostMs[i] = m_flFaceCostMs[i] > 0.f ? m_flFaceCostMs[i] * 0.8f + m_flFaceMs[i] * 0.2f : m_flFaceMs[i];
 		m_nFacesCaptured++;
 	}
 	m_iCaptureFace = -1;
+	if (bSkyApplied && iSavedSky)
+		r_3dsky->SetValue(iSavedSky);
+	if (bCheapApplied)
+	{
+		for (int c = 0; c < nCheapFaceCvars; c++)
+		{
+			if (auto pVar = s_pCheapFaceCvars[c]; pVar && iSavedCheapCvars[c] != s_tCheapFaceCvars[c].m_iCheap)
+				pVar->SetValue(iSavedCheapCvars[c]);
+		}
+	}
 
 	for (int i = 0; i < nCaptureCvars; i++)
 	{
-		if (auto pVar = s_pCaptureCvars[i])
+		if (auto pVar = s_pCaptureCvars[i]; pVar && iSavedCaptureCvars[i])
 			pVar->SetValue(iSavedCaptureCvars[i]);
 	}
 
 	m_bDrawing = false;
+	m_bFrameReady = true;
+	for (int f = 0; f < nFaces; ++f)
+		if (m_bFaceNeeded[f] && (!m_bFaceCapValid[f] || !m_pFaceTextures[f] || !m_pFaceMaterials[f]))
+			m_bFrameReady = false;
+	if (!m_bFrameReady)
+		Fallback(FB_CAPTURE);
+	else if (m_bComposite && !(m_bFrameReady = PrepareMesh()))
+		Fallback(FB_MESH);
 }
 
 // Debug: blit the 6 faces as a 3x2 grid of thumbnails in the top-left corner,
@@ -1129,10 +1106,11 @@ void CFlexFOV::CaptureGlobe(void* rcx, const CViewSetup& pViewSetup)
 // is enabled.
 void CFlexFOV::DrawDebug()
 {
-	if (!Vars::Visuals::UI::FlexFOVDebug.Value || !m_pFaceMaterials[0] || !I::EngineClient->IsInGame())
+	if (!Vars::Visuals::UI::FlexFOVDebug.Value || !I::EngineClient->IsInGame())
 		return;
 
 	auto pRenderContext = I::MaterialSystem->GetRenderContext();
+	if (!pRenderContext) return;
 
 	int iScreenW = 0, iScreenH = 0;
 	pRenderContext->GetWindowSize(iScreenW, iScreenH);
@@ -1142,7 +1120,7 @@ void CFlexFOV::DrawDebug()
 
 	for (int i = 0; i < FACE_COUNT; i++)
 	{
-		if (!m_pFaceMaterials[i])
+		if (!m_pFaceMaterials[i] || !m_bFaceCapValid[i])
 			continue;
 
 		const int iCol = i % 3;
@@ -1155,7 +1133,7 @@ void CFlexFOV::DrawDebug()
 		pRenderContext->DrawScreenSpaceRectangle(
 			m_pFaceMaterials[i],
 			iX, iY, iTile, iTile,
-			0, 0, m_iFaceW, m_iFaceH,
+			0, 0, m_targetW[i], m_targetH[i],
 			m_pFaceTextures[i]->GetActualWidth(), m_pFaceTextures[i]->GetActualHeight(),
 			nullptr, 1, 1
 		);
@@ -1181,7 +1159,7 @@ void CFlexFOV::DrawDebug()
 	};
 	static SAvg s_tFace[FACE_COUNT], s_tCapture, s_tComposite, s_tMain, s_tScene, s_tViewmodel, s_tFaces, s_tFrame;
 	static SAvg s_tProf[PROF_COUNT][CTX_COUNT], s_tModelCount[CTX_COUNT];
-	static SAvg s_tFaceModels[FACE_COUNT], s_tFaceAge[FACE_COUNT], s_tW2S, s_tMeshBuild;
+	static SAvg s_tFaceModels[FACE_COUNT], s_tFaceAge[FACE_COUNT], s_tW2S, s_tW2SMs, s_tMeshBuild;
 	static float s_flRebuildRate = 0.f;
 	static double s_flLastFrame = 0.0, s_flLastFlush = 0.0;
 	static bool s_bCheap = false, s_bSkipped = false;
@@ -1202,14 +1180,15 @@ void CFlexFOV::DrawDebug()
 		if (m_bFaceCapValid[i])
 			s_tFaceAge[i].Add(float(m_uCaptureFrame - m_uFaceCapFrame[i]));
 	}
-	s_tCapture.Add(m_flCaptureMs);
-	s_tComposite.Add(m_flCompositeMs);
-	s_tMeshBuild.Add(m_flMeshBuildMs);
-	s_tMain.Add(m_flMainPassMs);
-	s_tScene.Add(m_flSceneMs);
-	s_tViewmodel.Add(m_flViewmodelMs);
+	s_tCapture.Add(m_lastFrame.capture);
+	s_tComposite.Add(m_lastFrame.composite);
+	s_tMeshBuild.Add(m_lastFrame.mesh);
+	s_tMain.Add(m_lastFrame.main);
+	s_tScene.Add(m_lastFrame.scene);
+	s_tViewmodel.Add(m_lastFrame.viewmodel);
 	s_tFaces.Add(float(m_nFacesCaptured));
 	s_tW2S.Add(float(m_nW2SFrame));
+	s_tW2SMs.Add(m_flW2SFrameMs);
 	for (int s = 0; s < PROF_COUNT; s++)
 		for (int c = 0; c < CTX_COUNT; c++)
 			s_tProf[s][c].Add(m_flProfFrame[s][c]);
@@ -1223,14 +1202,14 @@ void CFlexFOV::DrawDebug()
 			s_tFace[i].Flush(); s_tFaceModels[i].Flush(); s_tFaceAge[i].Flush();
 		}
 		s_tCapture.Flush(); s_tComposite.Flush(); s_tMeshBuild.Flush(); s_tMain.Flush();
-		s_tScene.Flush(); s_tViewmodel.Flush(); s_tFaces.Flush(); s_tFrame.Flush(); s_tW2S.Flush();
+		s_tScene.Flush(); s_tViewmodel.Flush(); s_tFaces.Flush(); s_tFrame.Flush(); s_tW2S.Flush(); s_tW2SMs.Flush();
 		for (int s = 0; s < PROF_COUNT; s++)
 			for (int c = 0; c < CTX_COUNT; c++)
 				s_tProf[s][c].Flush();
 		for (int c = 0; c < CTX_COUNT; c++)
 			s_tModelCount[c].Flush();
-		s_bCheap = m_bMainPassCheap;
-		s_bSkipped = m_bSceneSkipped;
+		s_bCheap = m_lastFrame.cheap;
+		s_bSkipped = m_lastFrame.skipped;
 		// Drain the rebuild counter into a rate over the window just closed.
 		const float flWindow = float(flNow - s_flLastFlush);
 		s_flRebuildRate = s_flLastFlush > 0.0 && flWindow > 0.f ? m_nMeshRebuilds / flWindow : 0.f;
@@ -1253,12 +1232,12 @@ void CFlexFOV::DrawDebug()
 		m_bWideRig ? "wide" : "cube", m_iFaceW, m_iFaceH, s_tFaces.m_flAvg,
 		s_tFrame.m_flAvg > 0.f ? 1000.f / s_tFrame.m_flAvg : 0.f, s_tFrame.m_flAvg, s_tFrame.m_flMax));
 
-	// Settings echo, so a screenshot of the overlay is self-describing: the
-	// front-stagger state also reveals whether the >160fps auto engage is in.
-	Line(std::format("fov {:.0f}  quality {:.2f}  stagger {} (front {})  cheap periphery {}",
-		CurrentFov(), Vars::Visuals::UI::FlexFOVQuality.Value,
+	// Settings echo, so a screenshot of the overlay is self-describing.
+	Line(std::format("fov {:.0f} (actual {:.1f})  quality {:.2f}  stagger {}/{} (front {})  cheap periphery {}",
+		CurrentFov(), m_displayFov, Vars::Visuals::UI::FlexFOVQuality.Value,
 		Vars::Visuals::UI::FlexFOVStagger.Value,
-		Vars::Visuals::UI::FlexFOVStaggerFront.Value ? "on" : m_bAutoStaggerFront ? "auto" : "off",
+		Vars::Visuals::UI::FlexFOVPeripheryInterval.Value,
+		Vars::Visuals::UI::FlexFOVStaggerFront.Value ? "on" : "off",
 		Vars::Visuals::UI::FlexFOVCheapPeriphery.Value ? "on" : "off"));
 
 	// Main pass: "full" is the normal render; "replaced" is the scene-stripped
@@ -1270,7 +1249,9 @@ void CFlexFOV::DrawDebug()
 		? std::format("main {:.2f} ms ({})", s_tMain.m_flAvg, szMode)
 		: std::format("main {:.2f} ms ({})  scene {:.2f} ms", s_tMain.m_flAvg, szMode, s_tScene.m_flAvg));
 
-	static const char* s_szFaceShort[FACE_COUNT] = { "F", "B", "L", "R", "U", "D" };
+	static const char* cube[FACE_COUNT] = { "F", "B", "L", "R", "U", "D" };
+	static const char* wide[FACE_COUNT] = { "R", "L", "-", "-", "-", "-" };
+	const auto s_szFaceShort = m_bWideRig && WideYawDeg(m_flFovX) > 0 ? wide : cube;
 	std::string sFaces;
 	for (int i = 0; i < FACE_COUNT; i++)
 	{
@@ -1325,7 +1306,7 @@ void CFlexFOV::DrawDebug()
 	// passes), the dynamic-mesh chunk count, and how often the buckets rebuilt -
 	// ~fps while staggered+turning is expected, ~0 when the camera is still;
 	// a nonzero rate while stationary means a cache param is oscillating.
-	if (m_bComposite)
+	if (m_bPaintedComposite)
 	{
 		int nTris = 0;
 		std::string sTris;
@@ -1335,12 +1316,12 @@ void CFlexFOV::DrawDebug()
 			if (m_nCompTris[i])
 				sTris += std::format("{}{} {}", sTris.empty() ? "" : "  ", s_szFaceShort[i], m_nCompTris[i]);
 		}
-		Line(std::format("mesh {} tris [{}]  {} chunk(s)  rebuilds {:.0f}/s ({:.2f} ms ea)",
+		Line(std::format("mesh {} tris [{}]  {} chunk(s)  rebuilds {:.0f}/s ({:.2f} ms peak)",
 			nTris, sTris, m_nCompChunks, s_flRebuildRate, s_tMeshBuild.m_flMax));
 	}
 
 	// Overlay reprojection load (SDK::W2S routed through CFlexFOV::WorldToScreen)
-	// and face RT memory, incl. RTs retired but not yet drained. RGB888 RTs pad
+	// and live face color memory. RGB888 RTs pad
 	// to 32bpp on the GPU; mipmapped faces (quality > 0.6) cost an extra third.
 	size_t uRTBytes = 0;
 	int nLive = 0;
@@ -1351,13 +1332,40 @@ void CFlexFOV::DrawDebug()
 		uRTBytes += size_t(m_pFaceTextures[i]->GetActualWidth()) * m_pFaceTextures[i]->GetActualHeight() * 4;
 		nLive++;
 	}
-	if (std::clamp(Vars::Visuals::UI::FlexFOVQuality.Value, 0.2f, 1.f) > 0.6f)
+	if (m_bMipmaps)
 		uRTBytes += uRTBytes / 3;
-	Line(std::format("w2s {:.0f} calls/frame  face RTs ~{:.0f} MB ({} live, {} retired)",
-		s_tW2S.m_flAvg, uRTBytes / (1024.0 * 1024.0), nLive, m_vRetired.size()));
+	Line(std::format("w2s {:.0f} calls/frame ({:.3f} ms, {:.0f} ns/call, seed table {})  live face color ~{:.0f} MiB ({} faces)",
+		s_tW2S.m_flAvg, s_tW2SMs.m_flAvg, s_tW2S.m_flAvg > 0.f ? s_tW2SMs.m_flAvg * 1e6f / s_tW2S.m_flAvg : 0.f,
+		m_tLensLut.valid ? "ready" : m_tLensLut.building ? "pending" : "not needed",
+		uRTBytes / (1024.0 * 1024.0), nLive));
+	Line(std::format("status: {}", StatusText()));
 
-	Line(std::format("flexfov total {:.2f} ms (capture + composite + viewmodel + main)",
-		s_tCapture.m_flAvg + s_tComposite.m_flAvg + s_tViewmodel.m_flAvg + s_tMain.m_flAvg));
+	// Disposal: everything still waiting to be freed, and how drains went.
+	// Healthy: counts return to 0 within ~16 frames of a resize or reload.
+	// "deferred" climbing with no "drained" means the locked context is still
+	// queued; "fallback" then releases aged textures/materials anyway.
+	{
+		size_t uRetiredBytes = 0;
+		int nTex = 0, nMat = 0;
+		for (const auto& r : m_vRetired)
+		{
+			uRetiredBytes += r.m_uBytes;
+			nTex += r.m_pTexture != nullptr;
+			nMat += r.m_pMaterial != nullptr;
+		}
+		unsigned uOldest = 0;
+		if (!m_vRetired.empty()) uOldest = std::max(uOldest, m_retireTick - m_vRetired.front().m_uFrame);
+		if (!m_vRetiredMeshes.empty()) uOldest = std::max(uOldest, m_retireTick - m_vRetiredMeshes.front().m_uFrame);
+		const auto& st = m_retireStats;
+		Line(std::format("retired {} tex, {} mat, {} mesh (~{:.0f} MiB color), oldest {} f",
+			nTex, nMat, m_vRetiredMeshes.size(), uRetiredBytes / (1024.0 * 1024.0), uOldest));
+		Line(std::format("drains {} ok / {} deferred / {} fallback of {}  freed {} tex {} mat {} mesh  alloc fails {}/{}",
+			st.drained, st.deferred, st.fallback, st.attempts,
+			st.releasedTextures, st.releasedMaterials, st.destroyedMeshes, m_allocFailures, m_stageFailures));
+	}
+
+	Line(std::format("capture + main incl. paint {:.2f} ms",
+		s_tCapture.m_flAvg + s_tMain.m_flAvg));
 
 	// Scene-stage breakdown (the mini-vprof buckets), one row per stage with
 	// per-context columns, sorted by total cost so the top row is the thing to
@@ -1409,478 +1417,189 @@ void CFlexFOV::DrawDebug()
 	Line(std::format("{:<12} {}  ({} draws, inside world+transl)", "models", sModelCells, sModelCounts));
 }
 
-// M4: full reprojection. Tessellate the screen into a grid, map each vertex
-// through the inverse projection to a view ray, assign each triangle to the
-// cube face its centroid looks at, and draw the triangles in per-face passes
-// (each with that face's texture, UVs in that face's frame). Faces are captured
-// slightly oversized so boundary triangles still have valid UVs -> no seams.
+// Topology is owned by the lens plan. Coverage tests guarantee each stale
+// capture still contains its assigned triangles. Fold camera rotation and
+// projection into three vectors, updating only changed UVs before scene skip.
+bool CFlexFOV::PrepareMesh()
+{
+	auto ctx = I::MaterialSystem->GetRenderContext();
+	if (!ctx) return false;
+	int w = 0, h = 0;
+	ctx->GetWindowSize(w, h);
+	int screenW = 0, screenH = 0;
+	I::MatSystemSurface->GetScreenSize(screenW, screenH);
+	bool ready = w > 0 && h > 0 && w == screenW && h == screenH && w == m_tViewSetup.width
+		&& h == m_tViewSetup.height && ctx->GetMaxIndicesToRender() >= 3;
+	for (int i = 0; ready && i < FACE_COUNT; ++i)
+		if (!m_mesh[i].indices.empty())
+			ready = m_bFaceCapValid[i] && m_pFaceMaterials[i] && ctx->GetMaxVerticesToRender(m_pFaceMaterials[i]) >= 3;
+	ctx->Release();
+	if (!ready) return false;
+
+	const double start = SDK::PlatFloatTime();
+	const bool reset = w != m_meshW || h != m_meshH || m_meshPlan != m_uPlanGen;
+	if (reset) RetireCompMeshes();
+	bool changed = reset;
+	int total = 0;
+	for (int i = 0; i < FACE_COUNT; ++i)
+	{
+		auto& mesh = m_mesh[i];
+		m_nCompTris[i] = static_cast<int>(mesh.indices.size()) / 3;
+		total += m_nCompTris[i];
+		if (mesh.indices.empty()) continue;
+		const auto& fr = m_tFaceCapFrustum[i];
+		const bool aligned = m_uFaceCapFrame[i] == m_uCaptureFrame
+			|| (m_vFaceCapFwd[i] == m_vViewFwd && m_vFaceCapUp[i] == m_vViewUp);
+		const auto fold = [&](const Vec3& b)
+		{
+			if (aligned) return b;
+			const Vec3 world = m_vFaceCapRight[i] * b.x + m_vFaceCapUp[i] * b.y - m_vFaceCapFwd[i] * b.z;
+			return Vec3(world.Dot(m_vViewRight), world.Dot(m_vViewUp), -world.Dot(m_vViewFwd));
+		};
+		bool dirty = false;
+		if (!mesh.Update(m_vPlanRays, fold(fr.m_vFwd), fold(fr.m_vRight) / fr.m_flTanX,
+			fold(fr.m_vUp) / fr.m_flTanY, dirty))
+		{
+			m_meshPlan = 0;
+			return false;
+		}
+		if (dirty)
+		{
+			RetireCompMeshes(i);
+			changed = true;
+		}
+		else if (!reset && m_stableFrames[i] < COMP_BAKE_STABLE_FRAMES)
+			++m_stableFrames[i];
+	}
+	if (!total) return false;
+	m_meshPlan = m_uPlanGen;
+	m_meshW = w;
+	m_meshH = h;
+	if (changed)
+	{
+		++m_nMeshRebuilds;
+		m_flMeshBuildMs = float((SDK::PlatFloatTime() - start) * 1000.0);
+	}
+	return true;
+}
+
+bool CFlexFOV::EnsureStage()
+{
+	const int w = m_meshW, h = m_meshH;
+	if (w <= 0 || h <= 0) return false;
+	if (m_stageTexture && !m_stageTexture->IsError() && !IsErrorMaterial(m_stageMaterial)
+		&& m_stageTexture->GetActualWidth() == w && m_stageTexture->GetActualHeight() == h)
+		return true;
+
+	RetireResource(m_stageMaterial, m_stageTexture);
+	m_stageMaterial = nullptr;
+	m_stageTexture = nullptr;
+	const double now = SDK::PlatFloatTime();
+	if (now < m_nextStage) return false;
+	// Pessimistically count this attempt; success below clears it.
+	m_nextStage = now + RetryDelay(++m_stageFailures);
+	static unsigned generation = 0;
+	char name[64];
+	snprintf(name, sizeof(name), "FlexFOV_Stage_%u", ++generation);
+	I::MaterialSystem->BeginRenderTargetAllocation();
+	auto texture = I::MaterialSystem->CreateNamedRenderTargetTextureEx(name, w, h, RT_SIZE_LITERAL,
+		IMAGE_FORMAT_RGB888, MATERIAL_RT_DEPTH_NONE, TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT, 0);
+	if (texture) texture->IncrementReferenceCount();
+	I::MaterialSystem->EndRenderTargetAllocation();
+	if (!texture) return false;
+	if (texture->IsError() || !texture->IsRenderTarget() || texture->GetActualWidth() != w || texture->GetActualHeight() != h)
+	{
+		RetireResource(nullptr, texture);
+		return false;
+	}
+	auto kv = new KeyValues("UnlitGeneric");
+	kv->SetString("$basetexture", name);
+	kv->SetInt("$ignorez", 1);
+	kv->SetInt("$nofog", 1);
+	auto material = F::Materials.Create(name, kv);
+	if (IsErrorMaterial(material))
+	{
+		RetireResource(material, texture);
+		return false;
+	}
+	m_stageMaterial = material;
+	m_stageTexture = texture;
+	m_nextStage = 0;
+	m_stageFailures = 0;
+	return true;
+}
+
+bool CFlexFOV::PresentStage()
+{
+	if (!m_staged || !m_bFrameReady || !m_bComposite || m_bDrawing || !m_stageTexture || m_stageTexture->IsError()
+		|| IsErrorMaterial(m_stageMaterial) || !I::EngineClient->IsInGame()) return false;
+	auto ctx = I::MaterialSystem->GetRenderContext();
+	if (!ctx) return false;
+	int x = 0, y = 0, w = 0, h = 0, sw = 0, sh = 0;
+	ctx->GetViewport(x, y, w, h);
+	ctx->GetWindowSize(sw, sh);
+	const bool valid = !x && !y && w == m_meshW && h == m_meshH && sw == w && sh == h
+		&& w == m_stageTexture->GetActualWidth() && h == m_stageTexture->GetActualHeight()
+		&& ctx->GetMaxVerticesToRender(m_stageMaterial) >= 4 && ctx->GetMaxIndicesToRender() >= 6;
+	if (valid)
+		ctx->DrawScreenSpaceRectangle(m_stageMaterial, 0, 0, w, h, 0, 0, w - 1.f, h - 1.f, w, h, nullptr, 1, 1);
+	ctx->Release();
+	return valid;
+}
+
+bool CFlexFOV::TryReplaceScene(const CViewSetup& view)
+{
+	if (!m_replacePending || m_bDrawing) return false;
+	m_replacePending = false;
+	if (view.x || view.y || view.width != m_meshW || view.height != m_meshH)
+	{
+		m_staged = false;
+		Fallback(FB_VIEWPORT);
+		return false;
+	}
+	if (!ShouldReplaceView() || !PresentStage())
+	{
+		m_staged = false;
+		return false;
+	}
+	m_bPaintedComposite = true;
+	BeginCheapMainView();
+	return true;
+}
+
 void CFlexFOV::DrawComposite()
 {
-	m_bPaintedComposite = false;
-	if (!m_bComposite || !m_pFaceMaterials[FACE_FRONT] || !I::EngineClient->IsInGame())
-		return;
+	// Reapply after post-processing, or present here for a full main pass.
+	if (H::Draw.m_nScreenW == m_meshW && H::Draw.m_nScreenH == m_meshH && PresentStage())
+		m_bPaintedComposite = true;
+}
 
+void CFlexFOV::StageComposite()
+{
+	m_staged = false;
+	if (!m_bComposite || !m_bFrameReady || !I::EngineClient->IsInGame() || !EnsureStage()) return;
 	const double flCompositeStart = SDK::PlatFloatTime();
-
 	auto pRenderContext = I::MaterialSystem->GetRenderContext();
-
+	if (!pRenderContext) return;
 	int sw = 0, sh = 0;
 	pRenderContext->GetWindowSize(sw, sh);
-	const float flAspect = sh ? float(sw) / float(sh) : (16.f / 9.f);
-	// Driven by the FOV slider; default to 140 when the slider is low/off.
-	const float flFovX = CurrentFov();
-	const float flStrength = Vars::Visuals::UI::FlexFOVStrength.Value; // Panini compression d
-
-	// The mesh must match the rig the textures were captured with; while a rig
-	// rebuild is debouncing skip drawing (ShouldReplaceView already fell back to
-	// the normal render for the same reason).
-	if (UseWideRig(flFovX, flAspect) != m_bWideRig)
+	if (sw != m_meshW || sh != m_meshH)
 	{
 		pRenderContext->Release();
 		return;
 	}
-
-	// Panini->Mercator transition band from the player's slider.
-	float flLo, flHi;
-	TransitionBand(flLo, flHi);
-
-	// Radial-projection blend for this frame, from the pitch the faces were
-	// captured at. Quantized so the mesh cache below only rebuilds every ~1.5deg
-	// of pitch in vertical-stereographic mode instead of every frame while
-	// pitching (the per-step warp change is far below a pixel at this
-	// granularity).
-	const float flStereo = std::round(CurrentStereoBlend(m_vViewAngles.x, flFovX) * 64.f) / 64.f;
-
-	// Snapshot the projection inputs for WorldToScreen (single source of truth so
-	// overlays reproject with the exact same parameters as the mesh warp).
-	m_flAspect = flAspect;
-	m_flFovX = flFovX;
-	m_flStrength = flStrength;
-	m_flStereoBlend = flStereo;
-	m_flTierLo = flLo;
-	m_flTierHi = flHi;
-
-	// Rotation compensation for staggered faces: build, per face, the rotation
-	// taking a mesh ray from the current view frame (the one m_vView* was
-	// latched with, same vintage as the freshest faces) into the frame the face
-	// was CAPTURED in. Rotation-only reprojection of world content is exact (no
-	// parallax), so a stale face still shows world-correct orientation. Ray
-	// space is x = right, y = up, z = -forward; the columns below are the
-	// images of those axes (world-ify with the current basis, project onto the
-	// capture basis).
-	const int nRigFaces = m_bWideRig ? (WideYawDeg(flFovX) > 0.f ? 2 : 1) : FACE_COUNT;
-	Vec3 vCapX[FACE_COUNT], vCapY[FACE_COUNT], vCapZ[FACE_COUNT];
-	bool bFaceUsable[FACE_COUNT] = {}, bFaceAligned[FACE_COUNT] = {};
-	bool bAllAligned = true;
-	for (int f = 0; f < nRigFaces; f++)
-	{
-		if (!m_bFaceCapValid[f] || !m_pFaceMaterials[f])
-			continue; // RT never written since the last rebuild: not a candidate
-		bFaceUsable[f] = true;
-		bFaceAligned[f] = m_vFaceCapFwd[f].Dot(m_vViewFwd) > 0.9999995f
-			&& m_vFaceCapUp[f].Dot(m_vViewUp) > 0.9999995f;
-		if (bFaceAligned[f])
-			continue;
-		// Only faces the cached mesh actually samples can invalidate it: an
-		// unneeded stale face (e.g. BACK at moderate fov, never re-captured)
-		// still gets its matrix as a rebuild candidate but must not force a
-		// bucket rebuild every frame.
-		if (m_bFaceNeeded[f])
-			bAllAligned = false;
-		vCapX[f] = Vec3(m_vViewRight.Dot(m_vFaceCapRight[f]), m_vViewRight.Dot(m_vFaceCapUp[f]), -m_vViewRight.Dot(m_vFaceCapFwd[f]));
-		vCapY[f] = Vec3(m_vViewUp.Dot(m_vFaceCapRight[f]), m_vViewUp.Dot(m_vFaceCapUp[f]), -m_vViewUp.Dot(m_vFaceCapFwd[f]));
-		vCapZ[f] = Vec3(-m_vViewFwd.Dot(m_vFaceCapRight[f]), -m_vViewFwd.Dot(m_vFaceCapUp[f]), m_vViewFwd.Dot(m_vFaceCapFwd[f]));
-	}
-
-	// The screen-space warp (the ray grid) depends only on (fov, strength,
-	// aspect, stereo blend) - never on the view angles directly, because the
-	// warp is done entirely in view-local ray space. The triangle buckets (face
-	// assignment + UVs) additionally depend on the per-face capture alignment:
-	// with every face fresh (identity) they're cached until a param changes;
-	// with any stale face they rebuild per frame from the cached rays (cheap -
-	// dot products and a rotate per vertex, no transcendentals).
-	// The rig is part of the key: the stereo toggles can flip it while every
-	// float input stays identical (e.g. toggling vertical-stereo while looking
-	// level), and a cube-rig mesh drawn with wide-rig textures is garbage. The
-	// frustum generation is too: a face recaptured with a different (tightened)
-	// frustum invalidates the cached UVs even when every param is identical.
-	static std::vector<FVert> vBuckets[FACE_COUNT];
-	static float s_flCacheFov = -1.f, s_flCacheStrength = -1.f, s_flCacheAspect = -1.f, s_flCacheStereo = -1.f;
-	static float s_flCacheLo = -1.f, s_flCacheHi = -1.f;
-	static int s_iCacheWide = -1;
-	static int s_iCacheW = -1, s_iCacheH = -1; // half-pixel offset is resolution-dependent
-	static unsigned int s_uCacheFrusGen = 0xffffffffu;
-	static bool s_bBucketsAligned = true; // cached buckets were built all-identity
-	const bool bParamsChanged = flFovX != s_flCacheFov || flStrength != s_flCacheStrength || flAspect != s_flCacheAspect || flStereo != s_flCacheStereo
-		|| flLo != s_flCacheLo || flHi != s_flCacheHi
-		|| int(m_bWideRig) != s_iCacheWide || sw != s_iCacheW || sh != s_iCacheH;
-	m_flMeshBuildMs = 0.f;
-	// Toggling tight faces ON changes no projection param but must recompute the
-	// wanted rects (they're skipped while it's off), so treat the enable edge as a
-	// dirty. (The tight-off ideal-pass skip lives further down.)
-	const bool bTightWanted = Vars::Visuals::UI::FlexFOVTightFaces.Value;
-	static bool s_bTightPrev = false;
-	if (bTightWanted && !s_bTightPrev)
-		m_bWantDirty = true;
-	s_bTightPrev = bTightWanted;
-	const bool bFullRebuild = bParamsChanged || m_bWantDirty;
-	const bool bRebuiltNow = bFullRebuild || m_uFrustumGen != s_uCacheFrusGen || !bAllAligned || !s_bBucketsAligned;
-	if (bRebuiltNow)
-	{
-		const double flMeshStart = SDK::PlatFloatTime();
-		s_flCacheFov = flFovX; s_flCacheStrength = flStrength; s_flCacheAspect = flAspect; s_flCacheStereo = flStereo;
-		s_flCacheLo = flLo; s_flCacheHi = flHi;
-		s_iCacheWide = int(m_bWideRig);
-		s_iCacheW = sw; s_iCacheH = sh;
-		s_uCacheFrusGen = m_uFrustumGen;
-		s_bBucketsAligned = bAllAligned;
-
-		// Canonical (full-fov) face set for the rig, plus assignment priority.
-		Vec3 vCanFwd[FACE_COUNT], vCanRight[FACE_COUNT], vCanUp[FACE_COUNT];
-		float flHalfW, flHalfH;
-		const int nFaces = CanonicalRigBases(m_bWideRig, flFovX, vCanFwd, vCanRight, vCanUp, flHalfW, flHalfH);
-		int iPriority[FACE_COUNT];
-		if (m_bWideRig)
-		{
-			for (int f = 0; f < nFaces; f++)
-				iPriority[f] = f;
-		}
-		else
-		{
-			// Priority: front first, then sides, back last - pack triangles into
-			// the fewest (and cheapest-to-have) faces.
-			static const int s_iCubePriority[FACE_COUNT] =
-				{ FACE_FRONT, FACE_LEFT, FACE_RIGHT, FACE_UP, FACE_DOWN, FACE_BACK };
-			for (int f = 0; f < FACE_COUNT; f++)
-				iPriority[f] = s_iCubePriority[f];
-		}
-		const float flFullTanX = std::tan(flHalfW);
-		const float flFullTanY = std::tan(flHalfH);
-
-		// Per-face frustum the current textures were CAPTURED with: bases in the
-		// capture view frame's ray space, containment limits (tan * 0.99) and UV
-		// scales (d = 0.5/tan, the stitching invariant - now per face and axis).
-		// With tight faces off (or before any tightening) these are exactly the
-		// canonical full-face values, reproducing the original behavior.
-		Vec3 vBFwd[FACE_COUNT], vBRight[FACE_COUNT], vBUp[FACE_COUNT];
-		float flLimX[FACE_COUNT] = {}, flLimY[FACE_COUNT] = {};
-		float dU[FACE_COUNT] = {}, dV[FACE_COUNT] = {};
-		for (int f = 0; f < nFaces; f++)
-		{
-			if (!bFaceUsable[f])
-				continue;
-			const FaceFrustum& tFrus = m_tFaceCapFrustum[f];
-			vBFwd[f] = tFrus.m_vFwd; vBRight[f] = tFrus.m_vRight; vBUp[f] = tFrus.m_vUp;
-			flLimX[f] = tFrus.m_flTanX * 0.99f;
-			flLimY[f] = tFrus.m_flTanY * 0.99f;
-			dU[f] = 0.5f / tFrus.m_flTanX;
-			dV[f] = 0.5f / tFrus.m_flTanY;
-		}
-
-		// Peripheral triangles only span enough angle to need the fine grid at
-		// very wide fov; below that a coarser mesh is visually identical and
-		// cuts the per-frame rebuild + dynamic upload cost by ~2.25x (the
-		// composite's whole cost scales with triangle count). Part of the cache
-		// key via flFovX.
-		const int nGrid = flFovX > 250.f ? 96 : 64;
-		const int nSide = nGrid + 1;
-
-		// Per-vertex rays and clip positions. Param-keyed only (never depend on
-		// the capture bases), so they survive the per-frame bucket rebuilds
-		// staggering causes while the camera turns.
-		static std::vector<Vec3> vRays;
-		if (bParamsChanged || int(vRays.size()) != nSide * nSide)
-		{
-			// Resolve every fov/strength/stereo-only projection scale once, then
-			// reuse across all nSide^2 vertices (was a fistful of transcendentals
-			// per vertex).
-			const RayCtx tRayCtx = MakeRayCtx(flFovX, flStrength, flStereo, flLo, flHi);
-			vRays.resize(nSide * nSide);
-			const float flInvAspect = 1.f / flAspect;
-			for (int j = 0; j < nSide; j++)
-			{
-				const float cy = (-1.f + 2.f * j / nGrid) * flInvAspect;
-				for (int i = 0; i < nSide; i++)
-				{
-					const float cx = -1.f + 2.f * i / nGrid;
-					vRays[j * nSide + i] = ScreenToRay(cx, cy, tRayCtx);
-				}
-			}
-		}
-
-		// --- Wanted capture rects (param-keyed) --------------------------------
-		// Redo the triangle assignment against the CANONICAL full-fov faces -
-		// deliberately ignoring the (possibly tightened) frusta the current
-		// textures hold - and record, per face, the tangent-space bounds of
-		// every vertex that lands on it. CaptureGlobe narrows each face's next
-		// capture to this rect plus margin. Computing it against the full faces
-		// is what lets a face's rect GROW again when the params change: deriving
-		// it from the drawn buckets would shrink-lock, since the drawn mask can
-		// only assign what the last (tight) capture contains.
-		//
-		// Only CaptureGlobe consumes these rects, and only when tight faces is on
-		// - so with tight faces off the whole ideal-mask + accumulate pass (a full
-		// nSide^2-per-face sweep) is dead work. Skip it there; m_bWantValid stays
-		// whatever it was (CaptureGlobe ignores it while the cvar is off). The
-		// tight-enable edge above forced m_bWantDirty, so this recomputes then.
-		if (bTightWanted && bFullRebuild)
-		{
-			static std::vector<unsigned char> vIdealMask;
-			vIdealMask.assign(vRays.size(), 0);
-			for (int f = 0; f < nFaces; f++)
-			{
-				const unsigned char uBit = 1 << f;
-				for (size_t n = 0; n < vRays.size(); n++)
-				{
-					const Vec3& r = vRays[n];
-					const float lz = -Dot3(r, vCanFwd[f]);
-					if (lz < -0.05f
-						&& std::fabs(Dot3(r, vCanRight[f])) <= -lz * flFullTanX * 0.99f
-						&& std::fabs(Dot3(r, vCanUp[f])) <= -lz * flFullTanY * 0.99f)
-						vIdealMask[n] |= uBit;
-				}
-			}
-
-			float flX0[FACE_COUNT], flX1[FACE_COUNT], flY0[FACE_COUNT], flY1[FACE_COUNT];
-			for (int f = 0; f < FACE_COUNT; f++)
-			{
-				flX0[f] = flY0[f] = 1e30f;
-				flX1[f] = flY1[f] = -1e30f;
-			}
-			const auto AccumVert = [&](int iFace, int idx)
-			{
-				const Vec3& r = vRays[idx];
-				float lz = -Dot3(r, vCanFwd[iFace]);
-				if (lz > -0.2f)
-					lz = -0.2f; // same guard as the UV path (fallback verts can straddle)
-				const float tx = std::clamp(-Dot3(r, vCanRight[iFace]) / lz, -flFullTanX, flFullTanX);
-				const float ty = std::clamp(-Dot3(r, vCanUp[iFace]) / lz, -flFullTanY, flFullTanY);
-				flX0[iFace] = std::min(flX0[iFace], tx); flX1[iFace] = std::max(flX1[iFace], tx);
-				flY0[iFace] = std::min(flY0[iFace], ty); flY1[iFace] = std::max(flY1[iFace], ty);
-			};
-			const auto AccumTri = [&](int a, int b, int c)
-			{
-				// Same priority-then-fallback assignment as EmitTri below, on the
-				// canonical faces with the unrotated rays.
-				const unsigned char uMask = vIdealMask[a] & vIdealMask[b] & vIdealMask[c];
-				int iFace = -1;
-				for (int p = 0; p < nFaces && iFace < 0; p++)
-				{
-					const int f = iPriority[p];
-					if (uMask & (1 << f))
-						iFace = f;
-				}
-				if (iFace < 0)
-				{
-					const int tri[3] = { a, b, c };
-					float flBestMin = -1e30f;
-					for (int f = 0; f < nFaces; f++)
-					{
-						float flMin = 1e30f;
-						for (int t = 0; t < 3; t++)
-							flMin = std::min(flMin, Dot3(vRays[tri[t]], vCanFwd[f]));
-						if (flMin > flBestMin) { flBestMin = flMin; iFace = f; }
-					}
-				}
-				AccumVert(iFace, a); AccumVert(iFace, b); AccumVert(iFace, c);
-			};
-			for (int j = 0; j < nGrid; j++)
-			{
-				for (int i = 0; i < nGrid; i++)
-				{
-					const int v00 = j * nSide + i;
-					AccumTri(v00, v00 + nSide, v00 + nSide + 1);
-					AccumTri(v00, v00 + nSide + 1, v00 + 1);
-				}
-			}
-
-			// Margin + outward quantization per side, in angle space, clamped to
-			// the full face. Margin keeps a stale (staggered) face's content valid
-			// while the camera rotates between refreshes; quantization keeps the
-			// frustum stable so tiny mesh jitter doesn't force recaptures.
-			const auto Widen = [](float flLoTan, float flHiTan, float flHalfDeg, float& flOut0, float& flOut1)
-			{
-				float a0 = std::atan(flLoTan) / FLEXFOV_DEG2RAD - FLEXFOV_TIGHT_MARGIN_DEG;
-				float a1 = std::atan(flHiTan) / FLEXFOV_DEG2RAD + FLEXFOV_TIGHT_MARGIN_DEG;
-				a0 = std::floor(a0 / FLEXFOV_TIGHT_QUANT_DEG) * FLEXFOV_TIGHT_QUANT_DEG;
-				a1 = std::ceil(a1 / FLEXFOV_TIGHT_QUANT_DEG) * FLEXFOV_TIGHT_QUANT_DEG;
-				flOut0 = std::tan(std::max(a0, -flHalfDeg) * FLEXFOV_DEG2RAD);
-				flOut1 = std::tan(std::min(a1, flHalfDeg) * FLEXFOV_DEG2RAD);
-			};
-			const float flHalfDegW = flHalfW / FLEXFOV_DEG2RAD;
-			const float flHalfDegH = flHalfH / FLEXFOV_DEG2RAD;
-			for (int f = 0; f < FACE_COUNT; f++)
-			{
-				m_bWantValid[f] = f < nFaces && flX1[f] >= flX0[f];
-				if (!m_bWantValid[f])
-					continue;
-				Widen(flX0[f], flX1[f], flHalfDegW, m_flWantX0[f], m_flWantX1[f]);
-				Widen(flY0[f], flY1[f], flHalfDegH, m_flWantY0[f], m_flWantY1[f]);
-			}
-		}
-		m_bWantDirty = false;
-
-		// Per-face view of the rays: fresh (aligned) faces read the shared grid
-		// directly; stale faces get the grid rotated into their capture frame;
-		// unusable faces (never captured) are excluded from assignment entirely.
-		// Only faces the mesh can sample are candidates: in view-local ray space
-		// the needed set is fixed by the projection params (rotation never
-		// changes which view-local directions the screen shows), so the
-		// previous build's m_bFaceNeeded is the right filter - it keeps the
-		// per-vertex work below off faces like UP/DOWN/BACK that hold no
-		// triangles at this fov. A boundary sliver a rotated stale face drops
-		// can then only land on a needed face via the fallback (worst case a
-		// one-frame clamp smear at the extreme periphery, subtler than the
-		// ancient content the unneeded face would show).
-		//
-		// Containment is also resolved here, once per vertex per face, into a
-		// bitmask - each grid vertex is shared by up to 6 triangles, so testing
-		// at the vertex level instead of inside EmitTri does the same work
-		// several times cheaper.
-		// A stale face rotates every ray into its capture frame before dotting
-		// against its (fixed) basis: r' = vCapX*r.x + vCapY*r.y + vCapZ*r.z, then
-		// Dot3(r', vB*). Since dot is linear, that equals Dot3(r, vB*') where the
-		// FOLDED basis vB*' = (Dot3(vCapX,vB*), Dot3(vCapY,vB*), Dot3(vCapZ,vB*)).
-		// So every containment / UV / fallback dot can run against the SHARED
-		// unrotated vRays with a per-face folded basis - no per-vertex rotated
-		// Vec3 array (was a full resize + write + reread per stale face). Aligned
-		// faces fold to the identity (their basis is unchanged).
-		Vec3 vBFwdF[FACE_COUNT], vBRightF[FACE_COUNT], vBUpF[FACE_COUNT];
-		bool bFaceInMesh[FACE_COUNT] = {};
-		static std::vector<unsigned char> vMask; // bit f: vertex ray inside face f's frustum
-		vMask.assign(vRays.size(), 0);
-		for (int f = 0; f < nFaces; f++)
-		{
-			// The previous build's needed-set is only a valid filter while the
-			// projection params are unchanged (stagger-driven rebuilds): a param
-			// change (fov/strength/transition/stereo/rig) can make a previously
-			// unneeded face needed, and filtering it out here would push its
-			// triangles onto a neighbor's clamped edge (a stretched smear of that
-			// face's border) - and leave its bucket empty, latching m_bFaceNeeded
-			// false so it never recovers.
-			if (!bFaceUsable[f] || (!bFullRebuild && !m_bFaceNeeded[f]))
-				continue;
-			bFaceInMesh[f] = true;
-			if (bFaceAligned[f])
-			{
-				vBFwdF[f] = vBFwd[f]; vBRightF[f] = vBRight[f]; vBUpF[f] = vBUp[f];
-			}
-			else
-			{
-				const auto Fold = [&](const Vec3& b)
-				{
-					return Vec3(Dot3(vCapX[f], b), Dot3(vCapY[f], b), Dot3(vCapZ[f], b));
-				};
-				vBFwdF[f] = Fold(vBFwd[f]); vBRightF[f] = Fold(vBRight[f]); vBUpF[f] = Fold(vBUp[f]);
-			}
-
-			const unsigned char uBit = 1 << f;
-			const Vec3 vF = vBFwdF[f], vR = vBRightF[f], vU = vBUpF[f];
-			const float flLimXf = flLimX[f], flLimYf = flLimY[f];
-			for (size_t n = 0; n < vRays.size(); n++)
-			{
-				const Vec3& r = vRays[n];
-				const float lz = -Dot3(r, vF);
-				if (lz < -0.05f
-					&& std::fabs(Dot3(r, vR)) <= -lz * flLimXf
-					&& std::fabs(Dot3(r, vU)) <= -lz * flLimYf)
-					vMask[n] |= uBit;
-			}
-		}
-
-		// Bucket each triangle into a face.
-		for (int f = 0; f < FACE_COUNT; f++)
-			vBuckets[f].clear();
-
-		auto ClipX = [&](int idx) { return -1.f + 2.f * (idx % nSide) / nGrid; };
-		auto ClipY = [&](int idx) { return -1.f + 2.f * (idx / nSide) / nGrid; };
-
-		auto EmitTri = [&](int a, int b, int c)
-		{
-			const int tri[3] = { a, b, c };
-
-			// Assign the triangle to the highest-priority face that fully contains
-			// all three vertices (precomputed per-vertex masks - containment was
-			// evaluated in each face's CAPTURE frame, so a stale face only claims
-			// triangles its content actually covers; as it rotates away, its
-			// border triangles migrate to fresher faces automatically). Nearest-
-			// face assignment would spread triangles across faces that the wide
-			// face fov makes unnecessary.
-			const unsigned char uMask = vMask[a] & vMask[b] & vMask[c];
-			int iFace = -1;
-			for (int p = 0; p < nFaces && iFace < 0; p++)
-			{
-				const int f = iPriority[p];
-				if (uMask & (1 << f))
-					iFace = f;
-			}
-
-			// Fallback for triangles no face fully contains (extreme-periphery
-			// smear regions): the face that best contains the *worst* vertex
-			// (max over faces of the min per-vertex alignment). Folded basis, so
-			// the dots run against the shared unrotated rays.
-			if (iFace < 0)
-			{
-				float flBestMin = -1e30f;
-				for (int f = 0; f < nFaces; f++)
-				{
-					if (!bFaceInMesh[f])
-						continue;
-					float flMin = 1e30f;
-					for (int t = 0; t < 3; t++)
-						flMin = std::min(flMin, Dot3(vRays[tri[t]], vBFwdF[f]));
-					if (flMin > flBestMin) { flBestMin = flMin; iFace = f; }
-				}
-			}
-			if (iFace < 0)
-				return; // no usable face at all (first frames after a rebuild)
-
-			for (int t = 0; t < 3; t++)
-			{
-				const Vec3& r = vRays[tri[t]];
-				float lz = -Dot3(r, vBFwdF[iFace]); // < 0 for the owning face
-				if (lz > -0.2f)
-					lz = -0.2f; // guard: never let a straddling vertex blow the UV to infinity
-				const float lx = Dot3(r, vBRightF[iFace]);
-				const float ly = Dot3(r, vBUpF[iFace]);
-				FVert fv;
-				fv.x = ClipX(tri[t]); fv.y = ClipY(tri[t]); fv.z = 0.5f;
-				// No UV clamp: faces are captured with margin around the containment
-				// rect (tight) or oversized outright (full), so boundary triangles
-				// sample the overlap region and stitch seamlessly.
-				fv.u = -lx / lz * dU[iFace] + 0.5f;
-				fv.v = 0.5f + ly / lz * dV[iFace]; // v flipped for D3D top-left origin
-				vBuckets[iFace].push_back(fv);
-			}
-		};
-
-		for (int j = 0; j < nGrid; j++)
-		{
-			for (int i = 0; i < nGrid; i++)
-			{
-				const int v00 = j * nSide + i;
-				const int v10 = v00 + 1;
-				const int v01 = v00 + nSide;
-				const int v11 = v01 + 1;
-				EmitTri(v00, v01, v11);
-				EmitTri(v00, v11, v10);
-			}
-		}
-
-		// Record which faces the mesh actually samples so CaptureGlobe only
-		// renders those. Face 0 (front / wide-right) stays on as the keystone.
-		for (int f = 0; f < FACE_COUNT; f++)
-			m_bFaceNeeded[f] = !vBuckets[f].empty();
-		m_bFaceNeeded[0] = true;
-
-		m_flMeshBuildMs = float((SDK::PlatFloatTime() - flMeshStart) * 1000.0);
-		m_nMeshRebuilds++;
-		m_uCompBucketGen++; // retained composite meshes (if any) are now stale
-	}
-	for (int f = 0; f < FACE_COUNT; f++)
-		m_nCompTris[f] = int(vBuckets[f].size()) / 3;
 	m_nCompChunks = 0;
+	size_t submitted = 0, expected = 0;
+	for (const auto& mesh : m_mesh) expected += mesh.indices.size();
 
+	// Partial draws must never touch the main framebuffer.
+	pRenderContext->PushRenderTargetAndViewport(m_stageTexture, 0, 0, sw, sh);
+	if (pRenderContext->GetRenderTarget() != m_stageTexture)
+	{
+		pRenderContext->PopRenderTargetAndViewport();
+		pRenderContext->Release();
+		return;
+	}
 	// Identity model/view/projection so vertex positions are clip coords.
 	pRenderContext->MatrixMode(MATERIAL_PROJECTION);
 	pRenderContext->PushMatrix();
@@ -1900,11 +1619,15 @@ void CFlexFOV::DrawComposite()
 	const float flHalfPxY = sh > 0 ? 1.f / sh : 0.f;
 
 	// Vertex/index fill shared by the dynamic and retained (static) mesh paths.
-	const auto FillVerts = [flHalfPxX, flHalfPxY](MeshDesc_t& desc, const std::vector<FVert>& vBucket, int base, int nCount)
+	const auto FillVerts = [flHalfPxX, flHalfPxY](MeshDesc_t& desc, const std::vector<FVert>& vBucket, const std::vector<unsigned short>& indices)
 	{
-		for (int n = 0; n < nCount; n++)
+		if (!desc.m_pPosition || !desc.m_pTexCoord[0] || !desc.m_pIndices || desc.m_nFirstVertex < 0
+			|| (desc.m_VertexSize_Color && !desc.m_pColor)
+			|| size_t(desc.m_nFirstVertex) + vBucket.size() > 65536u)
+			return false;
+		for (size_t n = 0; n < vBucket.size(); n++)
 		{
-			const FVert& fv = vBucket[base + n];
+			const FVert& fv = vBucket[n];
 
 			float* pPos = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(desc.m_pPosition) + n * desc.m_VertexSize_Position);
 			pPos[0] = fv.x - flHalfPxX; pPos[1] = fv.y + flHalfPxY; pPos[2] = fv.z;
@@ -1918,99 +1641,103 @@ void CFlexFOV::DrawComposite()
 				pCol[0] = pCol[1] = pCol[2] = pCol[3] = 255;
 			}
 
-			desc.m_pIndices[n] = static_cast<unsigned short>(desc.m_nFirstVertex + n);
 		}
+		for (size_t n = 0; n < indices.size(); ++n)
+			desc.m_pIndices[n] = static_cast<unsigned short>(desc.m_nFirstVertex + indices[n]);
+		return true;
 	};
 
-	// Retained-mesh upkeep. On a rebuild frame the old baked meshes no longer
-	// match the buckets - retire them (deferred destroy; queued draws may still
-	// reference them) and draw dynamic below. On the first stable frame after,
-	// bake the buckets into per-face static meshes; every later stable frame
-	// draws those with no vertex upload at all. IMesh::Draw routes through the
-	// material system's OnDrawMesh, so static draws queue exactly like dynamic
-	// ones under mat_queue_mode.
-	if (bRebuiltNow)
-		RetireCompMeshes();
-	else if (m_uCompMeshGen != m_uCompBucketGen)
+	// Retain stable buckets independently. A failed allocation only delays
+	// further bakes. Valid static meshes remain usable during the cooldown.
+	for (int f = 0; f < FACE_COUNT; ++f)
 	{
-		bool bBaked = true;
-		for (int f = 0; f < FACE_COUNT; f++)
+		IMaterial* pMat = m_pFaceMaterials[f];
+		if (m_mesh[f].indices.empty()) continue;
+		if (IsErrorMaterial(pMat) || m_mesh[f].vertices.empty()) break;
+		if (!m_pCompMesh[f] && m_stableFrames[f] >= COMP_BAKE_STABLE_FRAMES && flCompositeStart >= m_nextBake)
 		{
-			IMaterial* pMat = m_pFaceMaterials[f];
-			if (!pMat || vBuckets[f].empty())
-				continue;
-
-			// Single lock per face: a bucket tops out at nGrid^2*2 tris = ~55k
-			// verts/indices (96 grid, every triangle on one face), inside the
-			// unsigned-short index limit static meshes share with dynamic ones.
-			const int nTotal = static_cast<int>(vBuckets[f].size());
+			// A 96 grid needs at most 9,409 shared vertices and 55,296 indices
+			// per face, within the 16-bit index address range.
+			const int nTotal = static_cast<int>(m_mesh[f].vertices.size());
 			IMesh* pMesh = pRenderContext->CreateStaticMesh(pMat->GetVertexFormat(), "FlexFOV_Composite", pMat);
-			if (!pMesh)
+			if (pMesh)
 			{
-				bBaked = false; // OOM etc.: stay on the dynamic path this frame
-				continue;
-			}
-			pMesh->SetPrimitiveType(MATERIAL_TRIANGLES);
-
-			MeshDesc_t desc;
-			pMesh->LockMesh(nTotal, nTotal, desc);
-			FillVerts(desc, vBuckets[f], 0, nTotal);
-			pMesh->UnlockMesh(nTotal, nTotal, desc);
-
-			m_pCompMesh[f] = pMesh;
-		}
-		if (bBaked)
-			m_uCompMeshGen = m_uCompBucketGen;
-		else
-			RetireCompMeshes(); // partial bake is useless; retry next frame
-	}
-
-	if (m_uCompMeshGen == m_uCompBucketGen)
-	{
-		// Retained path: bind + draw, zero upload.
-		for (int f = 0; f < FACE_COUNT; f++)
-		{
-			if (!m_pFaceMaterials[f] || !m_pCompMesh[f])
-				continue;
-			pRenderContext->Bind(m_pFaceMaterials[f]);
-			m_pCompMesh[f]->Draw();
-			m_nCompChunks++;
-		}
-	}
-	else
-	{
-		// Dynamic path (buckets rebuilt this frame). One draw pass per face,
-		// chunked to stay within dynamic limits.
-		for (int f = 0; f < FACE_COUNT; f++)
-		{
-			IMaterial* pMat = m_pFaceMaterials[f];
-			if (!pMat || vBuckets[f].empty())
-				continue;
-
-			pRenderContext->Bind(pMat);
-
-			int nMaxVerts = pRenderContext->GetMaxVerticesToRender(pMat);
-			int nMaxIndices = pRenderContext->GetMaxIndicesToRender();
-			int nChunk = std::min(nMaxVerts, nMaxIndices);
-			nChunk -= nChunk % 3; // whole triangles
-			if (nChunk < 3)
-				continue;
-
-			const int nTotal = static_cast<int>(vBuckets[f].size());
-			for (int base = 0; base < nTotal; base += nChunk)
-			{
-				const int nCount = std::min(nChunk, nTotal - base);
-
-				IMesh* pMesh = pRenderContext->GetDynamicMesh(true, nullptr, nullptr, pMat);
 				pMesh->SetPrimitiveType(MATERIAL_TRIANGLES);
-				m_nCompChunks++;
-
-				MeshDesc_t desc;
-				pMesh->LockMesh(nCount, nCount, desc);
-				FillVerts(desc, vBuckets[f], base, nCount);
-				pMesh->UnlockMesh(nCount, nCount, desc);
-				pMesh->Draw();
+				MeshDesc_t desc{};
+				const int ni = static_cast<int>(m_mesh[f].indices.size());
+				pMesh->LockMesh(nTotal, ni, desc);
+				if (FillVerts(desc, m_mesh[f].vertices, m_mesh[f].indices))
+				{
+					pMesh->UnlockMesh(nTotal, ni, desc);
+					m_pCompMesh[f] = pMesh;
+				}
+				else
+				{
+					pMesh->UnlockMesh(0, 0, desc);
+					m_vRetiredMeshes.push_back({ pMesh, m_retireTick });
+				}
 			}
+			if (!m_pCompMesh[f]) m_nextBake = flCompositeStart + 1.0;
+		}
+		pRenderContext->Bind(pMat);
+		if (m_pCompMesh[f])
+		{
+			m_pCompMesh[f]->Draw();
+			submitted += m_mesh[f].indices.size();
+			++m_nCompChunks;
+			continue;
+		}
+
+		const int nMaxVerts = std::min(pRenderContext->GetMaxVerticesToRender(pMat), 65535);
+		const int nMaxIndices = pRenderContext->GetMaxIndicesToRender();
+		if (nMaxVerts < 3 || nMaxIndices < 3)
+			continue;
+
+		if (m_mesh[f].vertices.size() <= size_t(nMaxVerts) && m_mesh[f].indices.size() <= size_t(nMaxIndices))
+		{
+			IMesh* mesh = pRenderContext->GetDynamicMesh(true, nullptr, nullptr, pMat);
+			if (!mesh) break;
+			mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+			MeshDesc_t desc{};
+			const int nv = int(m_mesh[f].vertices.size()), ni = int(m_mesh[f].indices.size());
+			mesh->LockMesh(nv, ni, desc);
+			if (!FillVerts(desc, m_mesh[f].vertices, m_mesh[f].indices))
+			{
+				mesh->UnlockMesh(0, 0, desc);
+				break;
+			}
+			mesh->UnlockMesh(nv, ni, desc);
+			mesh->Draw();
+			submitted += ni;
+			++m_nCompChunks;
+			continue;
+		}
+
+		// Remap each chunk's shared vertices into the dynamic allocation.
+		// Reused capacity avoids allocations while turning. Both limits are
+		// independent: indices can outnumber vertices by almost six to one.
+		static std::vector<FVert> chunkVertices;
+		static std::vector<unsigned short> chunkIndices;
+		static std::vector<int> remap;
+		size_t base = 0;
+		while (base < m_mesh[f].indices.size())
+		{
+			BuildMeshChunk(m_mesh[f].vertices, m_mesh[f].indices, base, nMaxVerts, nMaxIndices, chunkVertices, chunkIndices, remap);
+			IMesh* pMesh = pRenderContext->GetDynamicMesh(true, nullptr, nullptr, pMat);
+			if (!pMesh) break;
+			pMesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+			m_nCompChunks++;
+			MeshDesc_t desc{};
+			const int nv = static_cast<int>(chunkVertices.size()), ni = static_cast<int>(chunkIndices.size());
+			pMesh->LockMesh(nv, ni, desc);
+			if (!FillVerts(desc, chunkVertices, chunkIndices))
+			{
+				pMesh->UnlockMesh(0, 0, desc);
+				break;
+			}
+			pMesh->UnlockMesh(nv, ni, desc);
+			pMesh->Draw();
+			submitted += ni;
 		}
 	}
 
@@ -2020,11 +1747,11 @@ void CFlexFOV::DrawComposite()
 	pRenderContext->PopMatrix();
 	pRenderContext->MatrixMode(MATERIAL_MODEL);
 	pRenderContext->PopMatrix();
-
+	pRenderContext->PopRenderTargetAndViewport();
 	pRenderContext->Release();
 
 	m_flCompositeMs = float((SDK::PlatFloatTime() - flCompositeStart) * 1000.0);
-	m_bPaintedComposite = true;
+	m_staged = m_bFrameReady && m_stageTexture && expected > 0 && expected == submitted;
 }
 
 // The composite covers every pixel of the main pass, including its viewmodels
@@ -2037,11 +1764,13 @@ void CFlexFOV::DrawComposite()
 void CFlexFOV::DrawViewmodel()
 {
 	m_flViewmodelMs = 0.f;
-	if (!m_bPaintedComposite || !m_bViewSetupValid)
+	static auto CViewRender_DrawViewModels = U::Hooks.m_mHooks["CViewRender_DrawViewModels"];
+	if (!m_bPaintedComposite || !m_bViewSetupValid || !CViewRender_DrawViewModels)
 		return;
 	const double flStart = SDK::PlatFloatTime();
 
 	auto pRenderContext = I::MaterialSystem->GetRenderContext();
+	if (!pRenderContext) return;
 	pRenderContext->ClearBuffers(false, true, false);
 	pRenderContext->Release();
 
@@ -2053,17 +1782,16 @@ void CFlexFOV::DrawViewmodel()
 	static auto r_drawentities = H::ConVars.FindVar("r_drawentities");
 	const int iOldViewmodel = r_drawviewmodel ? r_drawviewmodel->GetInt() : 1;
 	const int iOldEntities = r_drawentities ? r_drawentities->GetInt() : 1;
-	if (r_drawviewmodel)
+	if (r_drawviewmodel && !iOldViewmodel)
 		r_drawviewmodel->SetValue(1);
-	if (r_drawentities)
+	if (r_drawentities && !iOldEntities)
 		r_drawentities->SetValue(1);
 
-	static auto CViewRender_DrawViewModels = U::Hooks.m_mHooks["CViewRender_DrawViewModels"];
 	CViewRender_DrawViewModels->Call<void>(I::ViewRender, m_tViewSetup, true);
 
-	if (r_drawviewmodel)
+	if (r_drawviewmodel && !iOldViewmodel)
 		r_drawviewmodel->SetValue(iOldViewmodel);
-	if (r_drawentities)
+	if (r_drawentities && !iOldEntities)
 		r_drawentities->SetValue(iOldEntities);
 
 	m_flViewmodelMs = float((SDK::PlatFloatTime() - flStart) * 1000.0);
@@ -2071,10 +1799,17 @@ void CFlexFOV::DrawViewmodel()
 
 // Forward flex-FOV projection used by SDK::W2S while the composite is active.
 // world point -> view-local ray -> forward Panini/Mercator -> clip -> pixel.
-bool CFlexFOV::WorldToScreen(const Vec3& vWorld, Vec3& vScreen, bool bAlways)
+bool CFlexFOV::WorldToScreen(const Vec3& vWorld, Vec3& vScreen, bool bAlways, bool forBounds)
 {
 	m_nW2SAccum++; // overlay reprojection load, shown by the debug overlay
-	vScreen.z = 0.f;
+	vScreen = Vec3();
+	// Inclusive time per call, only while the debug overlay reads it.
+	struct Timer
+	{
+		float* out; double start;
+		Timer(float* o) : out(o), start(o ? SDK::PlatFloatTime() : 0.0) {}
+		~Timer() { if (out) *out += float((SDK::PlatFloatTime() - start) * 1000.0); }
+	} timer(Vars::Visuals::UI::FlexFOVDebug.Value ? &m_flW2SAccumMs : nullptr);
 
 	// Ray from the (snapshotted) eye to the target, in the cached view basis.
 	Vec3 vDir = vWorld - m_vEyeOrigin;
@@ -2090,14 +1825,15 @@ bool CFlexFOV::WorldToScreen(const Vec3& vWorld, Vec3& vScreen, bool bAlways)
 	const float fz = Dot3(vDir, m_vViewFwd) * flInvLen;
 
 	float sx = 0.f, sy = 0.f;
-	if (ForwardProject(fx, fy, fz, m_flFovX, m_flStrength, m_flStereoBlend, m_flTierLo, m_flTierHi, sx, sy))
+	if (ForwardProject(Vec3(fx, fy, fz), m_tLens, sx, sy, &m_tLensLut))
 	{
 		const float cx = sx;                 // clip x (-1..1)
 		const float cy = sy * m_flAspect;    // undo ScreenToRay's cy/aspect
 		// clip -> pixel, matching SDK::W2S's screen convention (y down).
 		vScreen.x = (0.5f + 0.5f * cx) * H::Draw.m_nScreenW;
 		vScreen.y = (0.5f - 0.5f * cy) * H::Draw.m_nScreenH;
-		return cx >= -1.f && cx <= 1.f && cy >= -1.f && cy <= 1.f;
+		// Preserve projectable off-screen points for partial bounds.
+		return forBounds || (std::fabs(cx) <= 1.000002f && std::fabs(cy) <= 1.000002f);
 	}
 
 	// Behind / outside the projectable domain. For bAlways (offscreen arrows) emit
@@ -2116,24 +1852,32 @@ bool CFlexFOV::WorldToScreen(const Vec3& vWorld, Vec3& vScreen, bool bAlways)
 }
 
 // Whether the face currently being captured (m_bDrawing) can possibly see a
-// point: angular test against the face axis, with slack for the entity's own
-// extent. Everything the per-face chams / glow passes draw is 2+ model draws
-// per entity per face, and at wide fov half the set is behind any given face.
+// point, with slack for the entity's own extent. Everything the per-face chams /
+// glow passes draw is 2+ model draws per entity per face, and at wide fov half
+// the set is behind any given face - so this is the cull that decides how much
+// work a face pass does, and how tight it is shows up directly in DrawModel.
+//
+// Sphere against the frustum's four side planes. Every plane passes through the
+// eye, so a plane's signed distance is just (fwd*tan -/+ off-axis) scaled by
+// 1/sqrt(1+tan^2); the sphere is rejected once that falls below -radius. Folding
+// the +/- pair into one |.| leaves 3 dots and 2 compares, and the behind-the-face
+// case needs no separate test (a point far enough back fails both axes).
+// Conservative only in the corners - a sphere can sit outside the pyramid while
+// still within reach of two planes - so it never culls something visible.
+//
+// This replaced a cone circumscribing the frustum, which was looser (77% more
+// solid angle on a tight 64x124 deg side face) and degenerated when the extent
+// approached the distance, because its asin slack saturated at 90 degrees -
+// callers with a large extent had to guard that case by hand. The plane form
+// handles it exactly and costs less.
 bool CFlexFOV::FaceCanSee(const Vec3& vOrigin, float flExtent)
 {
-	Vec3 vDelta = vOrigin - m_vEyeOrigin;
-	const float flDist = vDelta.Length();
-	if (flDist < 150.f) // close enough that the bbox can wrap any frustum
-		return true;
-	// cos(halfAngle + slack), where slack = asin(min(1, extent/dist)):
-	// expanded via cos(a+b) = cosA cosB - sinA sinB so neither asin nor cos runs.
-	// sinSlack = min(1, extent/dist); cosSlack = sqrt(1 - sinSlack^2). The old
-	// min(pi, .) clamp capped the sum at cos(pi) = -1, so clamp the result there.
-	const float flSinSlack = std::min(1.f, flExtent / flDist);
-	const float flCosSlack = std::sqrt(std::max(0.f, 1.f - flSinSlack * flSinSlack));
-	const float flCos = std::max(-1.f,
-		m_flCaptureHalfCos * flCosSlack - m_flCaptureHalfSin * flSinSlack);
-	return vDelta.Dot(m_vCaptureFwd) > flCos * flDist;
+	const Vec3 vDelta = vOrigin - m_vEyeOrigin;
+	const float flFwd = vDelta.Dot(m_vCaptureFwd);
+	const float flMin = -flExtent;
+	if ((flFwd * m_flCaptureTanX - std::fabs(vDelta.Dot(m_vCaptureRight))) * m_flCaptureInvX < flMin)
+		return false;
+	return (flFwd * m_flCaptureTanY - std::fabs(vDelta.Dot(m_vCaptureUp))) * m_flCaptureInvY >= flMin;
 }
 
 // Desired face width. Pixels-per-radian at a face center is
@@ -2149,7 +1893,8 @@ int CFlexFOV::DesiredFaceSize()
 	const int iBase = iScreenH > 0 ? iScreenH : 1024;
 	const float flFidelity = std::tan(FLEXFOV_FACE_FOV * 0.5f * FLEXFOV_DEG2RAD)
 		/ std::tan(FLEXFOV_REF_FACE_FOV * 0.5f * FLEXFOV_DEG2RAD);
-	const float flQuality = std::clamp(Vars::Visuals::UI::FlexFOVQuality.Value, 0.2f, 1.f);
+	const float quality = Vars::Visuals::UI::FlexFOVQuality.Value;
+	const float flQuality = std::isfinite(quality) ? std::clamp(quality, 0.2f, 1.f) : 1.f;
 	return std::clamp(static_cast<int>(iBase * flFidelity * flQuality), 256, 4096);
 }
 
@@ -2159,7 +1904,8 @@ void CFlexFOV::ComputeRig(bool& bWide, int& iW, int& iH)
 	I::MaterialSystem->GetBackBufferDimensions(iScreenW, iScreenH);
 	const float flAspect = iScreenH > 0 ? float(iScreenW) / float(iScreenH) : (16.f / 9.f);
 
-	bWide = UseWideRig(CurrentFov(), flAspect);
+	bWide = UseWideRig(CurrentFov(), flAspect)
+		&& !(m_bWideRejected && m_tWideRejected == CurrentLensKey(flAspect));
 	iW = iH = DesiredFaceSize();
 	if (bWide)
 	{
@@ -2182,41 +1928,56 @@ void CFlexFOV::ComputeRig(bool& bWide, int& iW, int& iH)
 void CFlexFOV::Initialize()
 {
 	ComputeRig(m_bWideRig, m_iFaceW, m_iFaceH);
-
-	// RT creation outside the engine's alloc window needs the explicit
-	// begin/end bracket, or the driver-side reallocation can crash when this
-	// runs mid-frame (fov/quality change rebuilds).
-	I::MaterialSystem->BeginRenderTargetAllocation();
-
-	// Glow silhouette/blur buffers for the face passes. Screen-sized, NOT
-	// face-sized: outlines are low-frequency, so rendering them at face
-	// resolution (~2x screen per axis) tripled the fill cost of every blur and
-	// halo blit for no visible gain. The halo blit upscales into the face.
-	{
-		int iScreenW = 0, iScreenH = 0;
-		I::MaterialSystem->GetBackBufferDimensions(iScreenW, iScreenH);
-		F::Glow.InitFlexBuffers(std::max(iScreenW, 640), std::max(iScreenH, 480));
-	}
-
-	// A rig/size switch means the mesh (and its recorded face usage) no longer
-	// matches; capture everything until DrawComposite rebuilds the mesh and
-	// records the real set, or a switched-index face could stay stale.
-	for (int i = 0; i < FACE_COUNT; i++)
-		m_bFaceNeeded[i] = true;
-
-	// The new RTs hold no content yet: invalidate the capture snapshots so
-	// CaptureGlobe force-captures everything needed (bypassing the stagger
-	// schedule) before the composite samples any of them. The wanted rects are
-	// stale too (face indices remap across a rig switch): drop them so the
-	// first captures take the full faces, and have the next mesh build
-	// recompute them even if no projection param changed (size-only rebuilds).
-	for (int i = 0; i < FACE_COUNT; i++)
+	m_bMipmaps = std::clamp(Vars::Visuals::UI::FlexFOVQuality.Value, 0.2f, 1.f) > 0.6f;
+	m_flNextAllocation = m_nextBake = 0.0;
+	m_allocFailures = 0;
+	m_flMismatchStart = -1.0;
+	m_bRecovery = true;
+	m_bFrameReady = false;
+	m_bPaintedComposite = false;
+	for (int i = 0; i < FACE_COUNT; ++i)
 	{
 		m_bFaceCapValid[i] = false;
-		m_bWantValid[i] = false;
+		m_flFaceCostMs[i] = 0.f;
+		m_targetW[i] = m_targetH[i] = 0;
 	}
 	m_bWantDirty = true;
+}
 
+bool CFlexFOV::EnsureFaces()
+{
+	const bool all = !m_bComposite;
+	const int nFaces = m_bWideRig ? (WideYawDeg(m_flFovX) > 0.f ? 2 : 1) : FACE_COUNT;
+	bool missing = false;
+	for (int i = 0; i < nFaces; ++i)
+	{
+		if (!all && !m_bFaceNeeded[i]) continue;
+		// Tiny polar strips have little screen area. Grow immediately once
+		// needed and retain the larger size until a rig rebuild to avoid churn.
+		const bool polar = !all && !m_bWideRig && (i == FACE_UP || i == FACE_DOWN);
+		const bool reducePolar = polar && m_flFaceShare[i] <= 0.02f && m_targetW[i] < m_iFaceW;
+		const int w = reducePolar ? std::max(256, m_iFaceW / 2) : m_iFaceW;
+		const int h = reducePolar ? std::max(256, m_iFaceH / 2) : m_iFaceH;
+		if (w != m_targetW[i] || h != m_targetH[i])
+		{
+			if (m_pFaceTextures[i] || m_pFaceMaterials[i])
+			{
+				RetireCompMeshes(i);
+				RetireResource(m_pFaceMaterials[i], m_pFaceTextures[i]);
+				m_pFaceMaterials[i] = nullptr;
+				m_pFaceTextures[i] = nullptr;
+			}
+			m_targetW[i] = w;
+			m_targetH[i] = h;
+			m_flFaceCostMs[i] = 0.f;
+			m_bFaceCapValid[i] = false;
+		}
+		missing |= !m_pFaceTextures[i] || !m_pFaceMaterials[i];
+	}
+	if (!missing) return true;
+	const double now = SDK::PlatFloatTime();
+	if (now < m_flNextAllocation) return false;
+	I::MaterialSystem->BeginRenderTargetAllocation();
 	// Generation-suffixed names: the old faces are deliberately kept alive for
 	// several frames after a rebuild (see RetireFaces/DrainRetired), and
 	// CreateNamedRenderTargetTextureEx resolves by name - a recurring name
@@ -2232,20 +1993,25 @@ void CFlexFOV::Initialize()
 	// on every face write. At low quality the faces render near/below screen
 	// density (little minification anywhere), so drop the mips there and save
 	// the per-write regeneration on the GPU-limited machines that slider is for.
-	const bool bMipmaps = std::clamp(Vars::Visuals::UI::FlexFOVQuality.Value, 0.2f, 1.f) > 0.6f;
-
-	const int nFaces = m_bWideRig ? 2 : FACE_COUNT;
+	const bool bMipmaps = m_bMipmaps;
+	bool complete = true;
 	for (int i = 0; i < nFaces; i++)
 	{
+		if ((!all && !m_bFaceNeeded[i]) || (m_pFaceTextures[i] && m_pFaceMaterials[i]))
+			continue;
+		// Partial prior allocations are retired before retrying under a fresh name.
+		RetireResource(m_pFaceMaterials[i], m_pFaceTextures[i]);
+		m_pFaceMaterials[i] = nullptr; m_pFaceTextures[i] = nullptr;
+		m_bFaceCapValid[i] = false;
 		char szName[64];
-		snprintf(szName, sizeof(szName), "%s_g%u_%dx%d", s_szFaceNames[i], s_uGeneration, m_iFaceW, m_iFaceH);
+		snprintf(szName, sizeof(szName), "%s_g%u_%dx%d", s_szFaceNames[i], s_uGeneration, m_targetW[i], m_targetH[i]);
 
 		if (!m_pFaceTextures[i])
 		{
 			m_pFaceTextures[i] = I::MaterialSystem->CreateNamedRenderTargetTextureEx(
 				szName,
-				m_iFaceW,
-				m_iFaceH,
+				m_targetW[i],
+				m_targetH[i],
 				RT_SIZE_LITERAL,
 				IMAGE_FORMAT_RGB888,
 				// Own depth per face: the fidelity-scaled faces are larger than
@@ -2254,16 +2020,22 @@ void CFlexFOV::Initialize()
 				TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT,
 				CREATERENDERTARGETFLAGS_HDR | (bMipmaps ? CREATERENDERTARGETFLAGS_AUTOMIPMAP : 0)
 			);
-			if (!m_pFaceTextures[i]) // allocation failure (VRAM) - skip, don't deref
-				continue;
-			// Undersized result = an aliased stale RT or a driver clamp; using it
-			// would overrun the viewport. Drop it and leave the face disabled.
-			if (m_pFaceTextures[i]->GetActualWidth() < m_iFaceW || m_pFaceTextures[i]->GetActualHeight() < m_iFaceH)
+			if (!m_pFaceTextures[i])
 			{
-				m_pFaceTextures[i] = nullptr;
+				complete = false;
 				continue;
 			}
 			m_pFaceTextures[i]->IncrementReferenceCount();
+			// The mesh samples the full normalized texture, so padding is
+			// just as invalid as an undersized target.
+			if (m_pFaceTextures[i]->IsError() || !m_pFaceTextures[i]->IsRenderTarget()
+				|| m_pFaceTextures[i]->GetActualWidth() != m_targetW[i] || m_pFaceTextures[i]->GetActualHeight() != m_targetH[i])
+			{
+				RetireResource(nullptr, m_pFaceTextures[i]);
+				m_pFaceTextures[i] = nullptr;
+				complete = false;
+				continue;
+			}
 		}
 
 		if (!m_pFaceMaterials[i])
@@ -2274,89 +2046,180 @@ void CFlexFOV::Initialize()
 			kv->SetInt("$nofog", 1);
 			kv->SetInt("$nocull", 1);
 			m_pFaceMaterials[i] = F::Materials.Create(szName, kv);
+			if (IsErrorMaterial(m_pFaceMaterials[i]))
+			{
+				RetireResource(m_pFaceMaterials[i], m_pFaceTextures[i]);
+				m_pFaceMaterials[i] = nullptr;
+				m_pFaceTextures[i] = nullptr;
+				complete = false;
+			}
 		}
 	}
-
 	I::MaterialSystem->EndRenderTargetAllocation();
+	// Each failed attempt can retire a partial set, so repeated failures back
+	// off exponentially instead of retrying every 0.4 s forever.
+	m_allocFailures = complete ? 0u : m_allocFailures + 1u;
+	m_flNextAllocation = complete ? 0.0 : now + RetryDelay(m_allocFailures);
+	return complete;
+}
+
+void CFlexFOV::RetireResource(IMaterial* material, ITexture* texture)
+{
+	if (!material && !texture)
+		return;
+	const size_t bytes = texture
+		? size_t(std::max(texture->GetActualWidth(), 0)) * size_t(std::max(texture->GetActualHeight(), 0)) * 4u : 0u;
+	m_vRetired.push_back({ material, texture, m_retireTick, bytes });
+}
+
+void CFlexFOV::AdvanceRetireTick()
+{
+	// Count distinct render frames, independent of activation, map resets
+	// and nested calls. A frame counter reset must never force a drain.
+	const int frame = I::GlobalVars->framecount;
+	if (frame != m_lastRetireFrame)
+	{
+		m_lastRetireFrame = frame;
+		++m_retireTick;
+	}
+}
+
+void CFlexFOV::ServiceRetired()
+{
+	if (m_vRetired.empty() && m_vRetiredMeshes.empty())
+		return;
+	AdvanceRetireTick();
+	DrainRetired(false);
 }
 
 void CFlexFOV::RetireFaces()
 {
+	m_staged = m_replacePending = false;
+	RetireResource(m_stageMaterial, m_stageTexture);
+	m_stageTexture = nullptr;
+	m_stageMaterial = nullptr;
+	m_nextStage = 0;
+	m_stageFailures = 0;
+	m_bFrameReady = false;
+	m_bPaintedComposite = false;
 	for (int i = 0; i < FACE_COUNT; i++)
 	{
-		if (m_pFaceMaterials[i] || m_pFaceTextures[i])
-			m_vRetired.push_back({ m_pFaceMaterials[i], m_pFaceTextures[i], m_uCaptureFrame });
+		RetireResource(m_pFaceMaterials[i], m_pFaceTextures[i]);
 		m_pFaceMaterials[i] = nullptr;
 		m_pFaceTextures[i] = nullptr;
+		m_bFaceCapValid[i] = false;
 	}
 }
 
-void CFlexFOV::RetireCompMeshes()
+void CFlexFOV::RetireCompMeshes(int face)
 {
 	for (int f = 0; f < FACE_COUNT; f++)
 	{
+		if (face >= 0 && f != face) continue;
+		m_stableFrames[f] = 0;
 		if (m_pCompMesh[f])
-			m_vRetiredMeshes.push_back({ m_pCompMesh[f], m_uCaptureFrame });
+			m_vRetiredMeshes.push_back({ m_pCompMesh[f], m_retireTick });
 		m_pCompMesh[f] = nullptr;
 	}
-	m_uCompMeshGen = 0; // retained set no longer matches any bucket generation
 }
 
 void CFlexFOV::DrainRetired(bool bAll)
 {
-	// The queued material system runs at most a couple of frames behind; 8
-	// capture frames is a comfortable margin before really destroying anything.
-	constexpr unsigned int uSafeAge = 8;
-
-	if (!m_vRetiredMeshes.empty())
+	// Age batches disposal work. Never infer that the render queue has
+	// finished from the frame counter alone.
+	const auto due = [&](const auto& list, unsigned age)
 	{
-		auto pRenderContext = I::MaterialSystem->GetRenderContext();
-		for (auto it = m_vRetiredMeshes.begin(); it != m_vRetiredMeshes.end();)
+		return !list.empty() && (bAll || m_retireTick - list.front().m_uFrame >= age);
+	};
+	if (!due(m_vRetiredMeshes, RETIRE_SAFE_AGE) && !due(m_vRetired, RETIRE_SAFE_AGE)) return;
+	auto& stats = m_retireStats;
+	++stats.attempts;
+
+	// Releases textures/materials at least minAge frames old.
+	const auto ReleaseResources = [&](unsigned minAge)
+	{
+		for (auto it = m_vRetired.begin(); it != m_vRetired.end();)
 		{
-			if (!bAll && m_uCaptureFrame - it->m_uFrame < uSafeAge)
+			if (!bAll && m_retireTick - it->m_uFrame < minAge)
 			{
 				++it;
 				continue;
 			}
-			pRenderContext->DestroyStaticMesh(it->m_pMesh);
-			it = m_vRetiredMeshes.erase(it);
-		}
-		pRenderContext->Release();
-	}
 
-	for (auto it = m_vRetired.begin(); it != m_vRetired.end();)
+			if (it->m_pMaterial)
+			{
+				// Through F::Materials.Remove, NOT a raw release: Create() registered
+				// the material in m_mMatList, and the CMaterial_Uncache hook blocks
+				// uncaching (and thus real teardown) for anything still in that list -
+				// a raw release both leaves a dangling pointer there and keeps the
+				// material (and its $basetexture ref) alive forever. Remove() adds
+				// its own 16-frame delay before DeleteIfUnreferenced.
+				F::Materials.Remove(it->m_pMaterial);
+				++stats.releasedMaterials;
+			}
+
+			if (it->m_pTexture)
+			{
+				it->m_pTexture->DecrementReferenceCount();
+				it->m_pTexture->DeleteIfUnreferenced();
+				++stats.releasedTextures;
+			}
+
+			it = m_vRetired.erase(it);
+		}
+	};
+
+	// Drain outstanding CPU submissions before switching to the locked
+	// context. If the engine still exposes a queue, nothing is destroyed here.
+	auto system = I::MaterialSystem;
+	if (!system) return;
+	if (system->GetThreadMode() != MATERIAL_SINGLE_THREADED)
+		system->ExecuteQueued();
+	const auto lock = system->Lock();
+	auto pRenderContext = system->GetRenderContext();
+	if (!pRenderContext || pRenderContext->GetCallQueue())
 	{
-		if (!bAll && m_uCaptureFrame - it->m_uFrame < uSafeAge)
+		if (pRenderContext) pRenderContext->Release();
+		system->Unlock(lock);
+		++stats.deferred;
+		++stats.streak;
+		// A queue that never clears would otherwise keep every retired target
+		// resident forever. Fall back to the main-thread rule CMaterials has
+		// used for live material edits: release only well-aged resources.
+		// Static meshes stay retired until a locked drain succeeds.
+		if (bAll || stats.streak >= RETIRE_FALLBACK_STREAK)
+		{
+			const size_t before = m_vRetired.size();
+			ReleaseResources(RETIRE_FALLBACK_AGE);
+			if (m_vRetired.size() != before)
+				++stats.fallback;
+		}
+		return;
+	}
+	stats.streak = 0;
+	++stats.drained;
+	pRenderContext->Flush(true);
+	for (auto it = m_vRetiredMeshes.begin(); it != m_vRetiredMeshes.end();)
+	{
+		if (!bAll && m_retireTick - it->m_uFrame < RETIRE_SAFE_AGE)
 		{
 			++it;
 			continue;
 		}
-
-		if (it->m_pMaterial)
-		{
-			// Through F::Materials.Remove, NOT a raw release: Create() registered
-			// the material in m_mMatList, and the CMaterial_Uncache hook blocks
-			// uncaching (and thus real teardown) for anything still in that list -
-			// a raw release both leaves a dangling pointer there and keeps the
-			// material (and its $basetexture ref) alive forever.
-			F::Materials.Remove(it->m_pMaterial);
-		}
-
-		if (it->m_pTexture)
-		{
-			it->m_pTexture->DecrementReferenceCount();
-			it->m_pTexture->DeleteIfUnreferenced();
-		}
-
-		it = m_vRetired.erase(it);
+		pRenderContext->DestroyStaticMesh(it->m_pMesh);
+		++stats.destroyedMeshes;
+		it = m_vRetiredMeshes.erase(it);
 	}
+	ReleaseResources(RETIRE_SAFE_AGE);
+	pRenderContext->Release();
+	system->Unlock(lock);
 }
 
-void CFlexFOV::Unload()
+void CFlexFOV::Unload(bool finalShutdown)
 {
 	F::Glow.UnloadFlexBuffers();
 
 	RetireFaces();
 	RetireCompMeshes();
-	DrainRetired(true);
+	if (finalShutdown) DrainRetired(true);
 }

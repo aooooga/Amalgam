@@ -213,7 +213,7 @@ double SDK::PlatFloatTime()
 	return Plat_FloatTime();
 }
 
-bool SDK::W2S(const Vec3& vOrigin, Vec3& vScreen, bool bAlways)
+static bool ProjectScreen(const Vec3& vOrigin, Vec3& vScreen, bool bAlways, bool forBounds)
 {
 	// Charged to whichever zone is open, so a report can say "ESP::Draw did
 	// 3,400 projections a frame" without W2S needing a zone of its own.
@@ -224,8 +224,8 @@ bool SDK::W2S(const Vec3& vOrigin, Vec3& vScreen, bool bAlways)
 	// m_mWorldToProjection matrix. Route every overlay through the forward flex
 	// projection so ESP / arrows / etc. land on the reprojected view and track
 	// enemies revealed outside the normal 90 cone.
-	if (F::FlexFOV.m_bComposite)
-		return F::FlexFOV.WorldToScreen(vOrigin, vScreen, bAlways);
+	if (F::FlexFOV.Presenting())
+		return F::FlexFOV.WorldToScreen(vOrigin, vScreen, bAlways, forBounds);
 
 	const auto& worldToScreen = H::Draw.m_mWorldToProjection.As3x4();
 
@@ -241,6 +241,11 @@ bool SDK::W2S(const Vec3& vOrigin, Vec3& vScreen, bool bAlways)
 	}
 
 	return bOnScreen;
+}
+
+bool SDK::W2S(const Vec3& vOrigin, Vec3& vScreen, bool bAlways)
+{
+	return ProjectScreen(vOrigin, vScreen, bAlways, false);
 }
 
 bool SDK::IsOnScreen(CBaseEntity* pEntity, const matrix3x4& mTransform, float* pLeft, float* pRight, float* pTop, float* pBottom, bool bAll)
@@ -263,7 +268,7 @@ bool SDK::IsOnScreen(CBaseEntity* pEntity, const matrix3x4& mTransform, float* p
 		Vec3 vPoint; Math::VectorTransform(vPoints[n], mTransform, vPoint);
 
 		Vec3 vScreen;
-		if (!W2S(vPoint, vScreen))
+		if (!ProjectScreen(vPoint, vScreen, false, true))
 		{
 			if (bAll)
 				return false;
@@ -307,7 +312,7 @@ bool SDK::IsOnScreen(CBaseEntity* pEntity, const Vec3& vOrigin, bool bAll)
 		Vec3 vPoint = vOrigin + vPoints[n];
 
 		Vec3 vScreen;
-		if (!W2S(vPoint, vScreen))
+		if (!ProjectScreen(vPoint, vScreen, false, true))
 		{
 			if (bAll)
 				return false;

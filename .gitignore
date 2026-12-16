@@ -361,3 +361,7 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Generated standalone FlexFOV verification and local NuGet bootstrap
+/build/flexfov-tests/
+/build/nuget.exe

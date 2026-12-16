@@ -36,8 +36,12 @@ MAKE_HOOK(IEngineVGui_Paint, U::Memory.GetVirtual(I::EngineVGui, 14), void,
 		// We're at the menu: if a capture is still open, nothing told us the match
 		// ended. Write it rather than lose it.
 		F::AutoVprof.FlushOrphaned();
+		// No RenderView runs outside a map, so retired FlexFOV/glow targets
+		// would otherwise stay resident until the next level loads.
+		if (!I::EngineClient->IsInGame())
+			F::FlexFOV.ServiceRetired();
 	}
-	else if (iMode & PAINT_INGAMEPANELS && !SDK::CleanScreenshot())
+	if (iMode & PAINT_INGAMEPANELS && !SDK::CleanScreenshot())
 	{
 		F::AutoVprof.Run();
 

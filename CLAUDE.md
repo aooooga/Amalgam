@@ -1,5 +1,21 @@
 # CLAUDE.md
 
+<!-- moved from ~/.claude/CLAUDE.md on 2026-10-09 (hona: keep Haiku writers lean; the global file rode along in every `claude -p` call). Same block in Amalgam, AoogaBot, Aoogalora, SRPLore: edit all four. -->
+## Your own usage limits and context window
+
+**You can check them. Read `~/.claude/statusline_last.json`.** The status line (`~/.claude/statusline.py`) saves it on every refresh.
+
+- `rate_limits.five_hour` / `rate_limits.seven_day` → `used_percentage`, `resets_at` (unix time). These are account-wide.
+- `context_window.used_percentage` → how full the window is.
+- `prompt_cache.expires_at` → when the cache goes cold.
+- `saved_at` → how fresh it is. Every open session overwrites this file, so check `session_id` is yours before trusting the context and cache numbers.
+
+Check it before starting anything expensive, and whenever she asks how much is left.
+
+## Voice
+
+- **A prompt starting `[voice]` is hona's speech, transcribed.** Read `C:\Users\Honaaa\Desktop\AoogaBot\misc_notes\voice\VOICE_FOR_CLAUDE.md` before answering the first one.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project
